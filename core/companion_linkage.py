@@ -23,6 +23,7 @@ from typing import Any
 from .astrbot_compat import logger
 from .identity import session_target_id
 from .models import SessionContext
+from .store import LINKED_WATCH_SESSION
 
 REGISTRY_ATTRIBUTE = "_private_companion_memory_providers"
 PROVIDER_API_VERSION = "companion.external-memory.v1"
@@ -463,7 +464,10 @@ class CompanionMemoryLinkage:
                         candidate_ids,
                         include_core_limit=core_quota,
                     )
-        raw = await reader(scope, limit=limit)
+        # Her own Watches follow the same switch as her self timeline elsewhere. They are
+        # recalled with the window's memories but are not counted as its memories (limit=0).
+        raw = await reader(scope, limit=limit, include_watches=limit > 0
+                           and config.bool("visibility.allow_self_timeline_everywhere", True))
         revision = await store.memory_revision()
         source_revision = await store.source_revision()
         if (str(raw.get("memory_revision")) != revision
@@ -480,12 +484,15 @@ class CompanionMemoryLinkage:
             raise ValueError("memory_read_authorization_changed")
         if matched_raw is None:
             return raw
+        # The store already reserved the Watches' slots; keep them out of the composition.
+        recent = list(raw.get("records") or ())
+        watches = [record for record in recent if getattr(record, "session_id", "") == LINKED_WATCH_SESSION]
         composed = self._compose_query_records(
             core_records=list(matched_raw.get("core_records") or ()),
             matched_records=list(matched_raw.get("records") or ()),
-            recent_records=list(raw.get("records") or ()),
-            limit=limit,
-        )
+            recent_records=[record for record in recent if record not in watches],
+            limit=limit - len(watches),
+        ) + watches
         provenance = {**(raw.get("provenance") or {}), **(matched_raw.get("provenance") or {})}
         return {
             **raw,
@@ -516,7 +523,7 @@ class CompanionMemoryLinkage:
             items.append({"id": _clean(record.id, 120), "content": content,
                 "occurred_at": _clean(record.occurred_at or record.created_at, 40),
                 "source": "memory_companion", "source_session_id": record.session_id,
-                "source_user_id": provenance.get("user_id") or (
+                "source_user_id": provenance["user_id"] if "user_id" in provenance else (
                     record.subject.id if record.subject.kind == "user" else record.object.id),
                 "source_bot_id": provenance.get("owner_bot_id", record.owner_bot_id),
                 "source_original_bot_id": record.owner_bot_id})
