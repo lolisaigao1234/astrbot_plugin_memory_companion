@@ -158,14 +158,27 @@ class FollowWindowLinkedMemoryTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "invalid authorized memory scope"):
                 await self.read(scope)
 
-    async def test_watches_are_her_own_bot_and_persona_and_capped(self):
+    async def test_watches_are_her_own_bot_and_persona_in_reserved_slots(self):
         for index in range(5):
             await self.store.insert_memory(watch("watch-%d" % index, at="2026-11-17T00:00:0%dZ" % index))
         for item in [watch("other-bot", owner="native-bot-b"), watch("other-persona", persona="persona"),
                      watch("self-owner", owner="self")]:
             await self.store.insert_memory(item)
-        self.assertEqual(["no-persona"], [r.id for r in (await self.read())["records"]])
+        for index in range(8):
+            await self.store.insert_memory(record("a", identifier="newer-%d" % index, persona="",
+                                                  at="2026-11-18T00:00:0%dZ" % index))
+        newer = ["newer-%d" % index for index in range(7, -1, -1)]
+        self.assertEqual(newer, [r.id for r in (await self.read())["records"]])
         result = await self.read(include_watches=True)
-        self.assertEqual(["watch-4", "watch-3", "watch-2", "no-persona"], [r.id for r in result["records"]])
-        self.assertEqual({"persona_life": 5, "manual_memory": 1}, result["type_counts"])
+        self.assertEqual(newer[:6] + ["watch-4", "watch-3"], [r.id for r in result["records"]])
+        self.assertEqual({"persona_life": 5, "manual_memory": 9}, result["type_counts"])
         self.assertEqual("", result["provenance"]["watch-4"]["user_id"])
+        self.assertEqual(newer[:3] + ["watch-4"], [r.id for r in (await self.read(limit=4, include_watches=True))["records"]])
+
+    async def test_reader_linked_on_two_bots_gets_no_watches(self):
+        twin = {**member("a"), "bot_id": "internal-bot-a2", "account_id": "native-bot-a2",
+                "session_id": "adapter-a:FriendMessage:a2"}
+        scope = {**self.scope, "group_id": "group", "persona_id": "persona", "members": [member("a"), twin]}
+        for item in [watch("watch-a", persona="persona"), watch("watch-a2", owner="native-bot-a2", persona="persona")]:
+            await self.store.insert_memory(item)
+        self.assertEqual(["persona-a"], [r.id for r in (await self.read(scope, include_watches=True))["records"]])
