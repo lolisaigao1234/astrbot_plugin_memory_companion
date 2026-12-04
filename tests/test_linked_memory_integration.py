@@ -104,6 +104,20 @@ class LinkedMemoryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.service.config = NS(bool=lambda key, default=True: key != "visibility.allow_self_timeline_everywhere")
         self.assertEqual({"no-persona-a"}, {i["id"] for i in (await self.read())["items"]})
 
+    async def test_follow_window_query_recall_keeps_the_watch_slot_beside_core_memory(self):
+        self.app.private_account_link_own_memory_persona = lambda m: ""
+        core = record("a", identifier="core-a", persona="", at=BEFORE); core.memory_type = "core_memory"
+        for item in [core, watch("watch-a"), *[record("a", identifier="newer-%d" % i, persona="",
+                     at="2026-11-18T00:00:0%dZ" % i) for i in range(3)]]:
+            await self.store.insert_memory(item)
+        request = {"schema": "companion.external-memory.v1", "source_plugin": "astrbot_plugin_private_companion",
+            "purpose": "recall", "context": {"scope": member_for(self.contexts["a"])}, "query": "最近看了什么",
+            "limit": 4, "max_chars": 20000}
+        request = self.registry.issue_memory_read(self.entry, request,
+            lambda: read_scope(self.app, self.contexts["a"], "recall"))
+        result = await self.registry.invoke(self.entry, "read", request)
+        self.assertEqual(["core-a", "newer-2", "newer-1", "watch-a"], [i["id"] for i in result["items"]])
+
     async def test_bidirectional_recall_excludes_unlinked_and_different_persona(self):
         self.configure()
         a = await self.read("a"); b = await self.read("b")
