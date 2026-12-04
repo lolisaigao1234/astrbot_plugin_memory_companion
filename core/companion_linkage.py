@@ -368,9 +368,10 @@ class CompanionMemoryLinkage:
                         candidate_ids,
                         include_core_limit=core_quota,
                     )
-        # Her own Watches follow the same switch as her self timeline elsewhere.
-        raw = await reader(scope, limit=limit,
-                           include_watches=config.bool("visibility.allow_self_timeline_everywhere", True))
+        # Her own Watches follow the same switch as her self timeline elsewhere. They are
+        # recalled with the window's memories but are not counted as its memories (limit=0).
+        raw = await reader(scope, limit=limit, include_watches=limit > 0
+                           and config.bool("visibility.allow_self_timeline_everywhere", True))
         revision = await store.memory_revision()
         source_revision = await store.source_revision()
         if (str(raw.get("memory_revision")) != revision

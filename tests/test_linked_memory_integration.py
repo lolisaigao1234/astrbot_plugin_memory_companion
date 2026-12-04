@@ -99,6 +99,8 @@ class LinkedMemoryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         result = await self.read()
         self.assertEqual({"no-persona-a", "watch-a"}, {i["id"] for i in result["items"]})
         self.assertEqual("", next(i for i in result["items"] if i["id"] == "watch-a")["source_user_id"])
+        summary = await self.registry.invoke(self.entry, "summary", self.issue("a", "summary"))
+        self.assertEqual(1, summary["counts"]["total"])  # Watches are not the window's memories.
         self.plugin.service.config = NS(bool=lambda key, default=True: key != "visibility.allow_self_timeline_everywhere")
         self.assertEqual({"no-persona-a"}, {i["id"] for i in (await self.read())["items"]})
 

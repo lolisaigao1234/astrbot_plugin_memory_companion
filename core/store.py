@@ -14495,11 +14495,12 @@ class MemoryStore(SummaryBatchStore):
         scoped = ("(m.scope='private' AND m.visibility IN ('private_pair','shareable') "
                   "AND (" + " OR ".join(clauses) + "))")
         if include_watches:
-            # Her own Watches are bot_self life, not a window's memory: the reader's
-            # own native bot and the same persona, never another member's bot.
-            own = next((m for m in members if m["native_account_id"] == reader and m.get("since") is None), None)
-            owner = (own.get("memory_identity") or {}).get("owner_bot_id", own["account_id"]) if own else ""
-            if isinstance(owner, str) and owner.strip() and owner != "self":
+            # Her own Watches are bot_self life, not a window's memory: the reader's own
+            # native bot (already checked by member_predicate) and the same persona. If the
+            # reader is linked on several bots, whose Watches to show is ambiguous: none.
+            own = [m for m in members if m["native_account_id"] == reader]
+            if len(own) == 1:
+                owner = (own[0].get("memory_identity") or {}).get("owner_bot_id", own[0]["account_id"])
                 scoped = ("(" + scoped + " OR (m.session_id=? AND m.memory_type='persona_life' "
                           "AND m.visibility='bot_self' AND m.owner_bot_id=? AND COALESCE(json_extract("
                           "CASE WHEN json_valid(m.metadata) THEN m.metadata ELSE '{}' END,'$.persona_id'),'')=?))")
@@ -14521,7 +14522,10 @@ class MemoryStore(SummaryBatchStore):
         provenance: dict[str, dict[str, Any]] = {}
         for record in records:
             member = next((m for m in members if m["session_id"] == record.session_id), None)
-            if member is None:  # A Watch: the bot's own life, not any user's memory.
+            if member is None:
+                if record.session_id != LINKED_WATCH_SESSION:
+                    raise ValueError("memory outside the authorized sessions")
+                # A Watch is her own life, not any user's memory.
                 provenance[record.id] = {"user_id": "", "owner_bot_id": record.owner_bot_id,
                                          "original_owner_bot_id": record.owner_bot_id}
                 continue
@@ -14540,14 +14544,16 @@ class MemoryStore(SummaryBatchStore):
         with self._lock:
             revision = self._memory_revision_sync()
             source_revision = self._source_revision_sync()
-            # Watches are frequent; cap them so they cannot crowd out the window's own memories.
+            # Watches get a few reserved slots (like the core-memory quota): present when
+            # they exist, but at most a quarter of the recall (and LINKED_WATCH_LIMIT).
+            watch_limit = min(LINKED_WATCH_LIMIT, max(1, safe_limit // 4)) if include_watches and safe_limit > 1 else 0
+            watch_rows = self._conn.execute("SELECT m.* FROM memories m WHERE " + where + " AND m.session_id=?" + order,
+                [*params, LINKED_WATCH_SESSION, watch_limit]).fetchall() if watch_limit else []
             rows = self._conn.execute("SELECT m.* FROM memories m WHERE " + where + " AND m.session_id!=?" + order,
-                [*params, LINKED_WATCH_SESSION, safe_limit]).fetchall()
-            if include_watches:
-                rows += self._conn.execute("SELECT m.* FROM memories m WHERE " + where + " AND m.session_id=?" + order,
-                    [*params, LINKED_WATCH_SESSION, min(LINKED_WATCH_LIMIT, safe_limit)]).fetchall()
-                rows = sorted(rows, key=lambda row: (row["occurred_at"] or "", row["created_at"] or "", row["id"]),
-                              reverse=True)[:safe_limit]
+                [*params, LINKED_WATCH_SESSION, safe_limit - len(watch_rows)]).fetchall()
+            if watch_rows:
+                rows = sorted([*rows, *watch_rows], reverse=True,
+                              key=lambda row: (row["occurred_at"] or "", row["created_at"] or "", row["id"]))
             counts = self._conn.execute("SELECT m.memory_type,COUNT(*) AS n FROM memories m WHERE " +
                 where + " GROUP BY m.memory_type", params).fetchall()
             if (self._memory_revision_sync() != revision or self._source_revision_sync() != source_revision):
