@@ -14545,7 +14545,7 @@ class MemoryStore(SummaryBatchStore):
             revision = self._memory_revision_sync()
             source_revision = self._source_revision_sync()
             # Watches get a few reserved slots (like the core-memory quota): present when
-            # they exist, but at most a quarter of the recall (and LINKED_WATCH_LIMIT).
+            # they exist: a quarter of the recall when limit > 1, at least 1, at most LINKED_WATCH_LIMIT.
             watch_limit = min(LINKED_WATCH_LIMIT, max(1, safe_limit // 4)) if include_watches and safe_limit > 1 else 0
             watch_rows = self._conn.execute("SELECT m.* FROM memories m WHERE " + where + " AND m.session_id=?" + order,
                 [*params, LINKED_WATCH_SESSION, watch_limit]).fetchall() if watch_limit else []
