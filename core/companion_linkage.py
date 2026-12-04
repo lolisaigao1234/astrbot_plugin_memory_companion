@@ -23,6 +23,7 @@ from typing import Any
 from .astrbot_compat import logger
 from .identity import session_target_id
 from .models import SessionContext
+from .store import LINKED_WATCH_SESSION
 
 REGISTRY_ATTRIBUTE = "_private_companion_memory_providers"
 PROVIDER_API_VERSION = "companion.external-memory.v1"
@@ -483,12 +484,15 @@ class CompanionMemoryLinkage:
             raise ValueError("memory_read_authorization_changed")
         if matched_raw is None:
             return raw
+        # The store already reserved the Watches' slots; keep them out of the composition.
+        recent = list(raw.get("records") or ())
+        watches = [record for record in recent if getattr(record, "session_id", "") == LINKED_WATCH_SESSION]
         composed = self._compose_query_records(
             core_records=list(matched_raw.get("core_records") or ()),
             matched_records=list(matched_raw.get("records") or ()),
-            recent_records=list(raw.get("records") or ()),
-            limit=limit,
-        )
+            recent_records=[record for record in recent if record not in watches],
+            limit=limit - len(watches),
+        ) + watches
         provenance = {**(raw.get("provenance") or {}), **(matched_raw.get("provenance") or {})}
         return {
             **raw,
