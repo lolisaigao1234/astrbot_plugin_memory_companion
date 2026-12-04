@@ -76,6 +76,9 @@ from .performance_tuning import MemoryPerformancePlan
 _ACL_UNSET = object()
 _RECORD_LIGHT_CACHE_MAX_ENTRIES = 16384
 _PERSON_RELATION_FIELDS = ("relation_address", "relation_label", "relation_note")
+# Private Companion records each Watch (her own video watching) as bot_self persona_life here.
+LINKED_WATCH_SESSION = "private_companion_v2:video_watch"
+LINKED_WATCH_LIMIT = 3
 
 
 def _text_fingerprint(value: Any) -> tuple[int, bytes]:
@@ -14433,14 +14436,15 @@ class MemoryStore(SummaryBatchStore):
             ).fetchall()
         return [MemoryRecord.from_row(row) for row in rows]
 
-    async def read_authorized_linked_memories(self, authorization, *, limit=8):
+    async def read_authorized_linked_memories(self, authorization, *, limit=8, include_watches=False):
         """Exact native sessions + bot + persona; one predicate for rows/counts.
 
         The caller must validate the host lease before and after this await.
         No aliases, identity rewriting, group expansion or fallback search.
+        ``include_watches`` adds the reader's own bot's Watches (see ``LINKED_WATCH_SESSION``).
         """
         return await self._run_recoverable_database_operation(
-            self._read_authorized_linked_memories_sync, authorization, limit)
+            self._read_authorized_linked_memories_sync, authorization, limit, include_watches)
 
     async def read_authorized_linked_memories_by_ids(
         self,
@@ -14458,12 +14462,22 @@ class MemoryStore(SummaryBatchStore):
         )
 
     @staticmethod
-    def _authorized_linked_where(authorization) -> tuple[str, list[Any], list[dict[str, Any]]]:
+    def _authorized_linked_where(
+        authorization,
+        *,
+        include_watches: bool = False,
+    ) -> tuple[str, list[Any], list[dict[str, Any]]]:
         members = authorization.get("members", [])
         persona = authorization.get("persona_id")
         reader = authorization.get("reader_user_id")
+        # A window that follows the AstrBot persona reads its own memories with "".
+        # That matches only memories recorded without a persona, never as a wildcard,
+        # and only for an unshared read of the reader's own window.
+        own_window = (isinstance(members, list) and len(members) == 1
+                      and authorization.get("group_id") is None
+                      and isinstance(members[0], dict) and members[0].get("native_account_id") == reader)
         if (authorization.get("schema") != "companion.linked-memory-read.v1"
-                or not isinstance(persona, str) or not persona or not reader
+                or not isinstance(persona, str) or not (persona or own_window) or not reader
                 or not isinstance(members, list) or not 1 <= len(members) <= 16):
             raise ValueError("invalid authorized memory scope")
         from .linked_memory_scope import member_predicate
@@ -14478,13 +14492,24 @@ class MemoryStore(SummaryBatchStore):
             clause, values = member_predicate(member, persona, reader)
             clauses.append(clause)
             params.extend(values)
+        scoped = ("(m.scope='private' AND m.visibility IN ('private_pair','shareable') "
+                  "AND (" + " OR ".join(clauses) + "))")
+        if include_watches:
+            # Her own Watches are bot_self life, not a window's memory: the reader's
+            # own native bot and the same persona, never another member's bot.
+            own = next((m for m in members if m["native_account_id"] == reader and m.get("since") is None), None)
+            owner = (own.get("memory_identity") or {}).get("owner_bot_id", own["account_id"]) if own else ""
+            if isinstance(owner, str) and owner.strip() and owner != "self":
+                scoped = ("(" + scoped + " OR (m.session_id=? AND m.memory_type='persona_life' "
+                          "AND m.visibility='bot_self' AND m.owner_bot_id=? AND COALESCE(json_extract("
+                          "CASE WHEN json_valid(m.metadata) THEN m.metadata ELSE '{}' END,'$.persona_id'),'')=?))")
+                params.extend([LINKED_WATCH_SESSION, owner, persona])
         validity, validity_params = validity_where_clause(valid_at=utc_now())
-        where = ("m.scope='private' AND m.visibility IN ('private_pair','shareable') "
-                 "AND m.review_status!='pending' AND m.lifecycle='stable_memory' "
+        where = ("m.review_status!='pending' AND m.lifecycle='stable_memory' "
                  "AND (m.memory_type!='core_memory' OR NOT json_valid(m.metadata) "
                  "OR json_type(m.metadata,'$.core_enabled') IS NULL "
                  "OR json_type(m.metadata,'$.core_enabled')='true') "
-                 "AND (" + " OR ".join(clauses) + ") AND " + validity)
+                 "AND " + scoped + " AND " + validity)
         params.extend(validity_params)
         return where, params, members
 
@@ -14495,7 +14520,11 @@ class MemoryStore(SummaryBatchStore):
     ) -> dict[str, dict[str, Any]]:
         provenance: dict[str, dict[str, Any]] = {}
         for record in records:
-            member = next(m for m in members if m["session_id"] == record.session_id)
+            member = next((m for m in members if m["session_id"] == record.session_id), None)
+            if member is None:  # A Watch: the bot's own life, not any user's memory.
+                provenance[record.id] = {"user_id": "", "owner_bot_id": record.owner_bot_id,
+                                         "original_owner_bot_id": record.owner_bot_id}
+                continue
             identity = member.get("memory_identity", {})
             provenance[record.id] = {
                 "user_id": member["native_account_id"],
@@ -14504,14 +14533,21 @@ class MemoryStore(SummaryBatchStore):
             }
         return provenance
 
-    def _read_authorized_linked_memories_sync(self, authorization, limit):
-        where, params, members = self._authorized_linked_where(authorization)
+    def _read_authorized_linked_memories_sync(self, authorization, limit, include_watches=False):
+        where, params, members = self._authorized_linked_where(authorization, include_watches=include_watches)
         safe_limit = max(0, min(20, int(limit)))
+        order = " ORDER BY m.occurred_at DESC, m.created_at DESC, m.id DESC LIMIT ?"
         with self._lock:
             revision = self._memory_revision_sync()
             source_revision = self._source_revision_sync()
-            rows = self._conn.execute("SELECT m.* FROM memories m WHERE " + where +
-                " ORDER BY m.occurred_at DESC, m.created_at DESC, m.id DESC LIMIT ?", [*params, safe_limit]).fetchall()
+            # Watches are frequent; cap them so they cannot crowd out the window's own memories.
+            rows = self._conn.execute("SELECT m.* FROM memories m WHERE " + where + " AND m.session_id!=?" + order,
+                [*params, LINKED_WATCH_SESSION, safe_limit]).fetchall()
+            if include_watches:
+                rows += self._conn.execute("SELECT m.* FROM memories m WHERE " + where + " AND m.session_id=?" + order,
+                    [*params, LINKED_WATCH_SESSION, min(LINKED_WATCH_LIMIT, safe_limit)]).fetchall()
+                rows = sorted(rows, key=lambda row: (row["occurred_at"] or "", row["created_at"] or "", row["id"]),
+                              reverse=True)[:safe_limit]
             counts = self._conn.execute("SELECT m.memory_type,COUNT(*) AS n FROM memories m WHERE " +
                 where + " GROUP BY m.memory_type", params).fetchall()
             if (self._memory_revision_sync() != revision or self._source_revision_sync() != source_revision):

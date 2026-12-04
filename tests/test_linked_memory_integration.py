@@ -15,7 +15,7 @@ import unittest
 
 from .package_bootstrap import bootstrap_package
 bootstrap_package()
-from .test_linked_memory_store import member, record, AFTER, BEFORE
+from .test_linked_memory_store import member, record, watch, AFTER, BEFORE
 from astrbot_plugin_memory_companion.core.companion_linkage import CompanionMemoryLinkage
 from astrbot_plugin_memory_companion.core.store import MemoryStore
 
@@ -90,6 +90,17 @@ class LinkedMemoryIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_default_off_keeps_native_user_memory_separate(self):
         result = await self.read()
         self.assertEqual({"memory-a"}, {i["id"] for i in result["items"]})
+
+    async def test_follow_window_recall_returns_its_memories_without_persona_and_her_watches(self):
+        self.app.private_account_link_own_memory_persona = lambda m: ""
+        for item in [record("a", identifier="no-persona-a", persona=""), watch("watch-a"),
+                     watch("watch-b", owner="native-bot-b")]:
+            await self.store.insert_memory(item)
+        result = await self.read()
+        self.assertEqual({"no-persona-a", "watch-a"}, {i["id"] for i in result["items"]})
+        self.assertEqual("", next(i for i in result["items"] if i["id"] == "watch-a")["source_user_id"])
+        self.plugin.service.config = NS(bool=lambda key, default=True: key != "visibility.allow_self_timeline_everywhere")
+        self.assertEqual({"no-persona-a"}, {i["id"] for i in (await self.read())["items"]})
 
     async def test_bidirectional_recall_excludes_unlinked_and_different_persona(self):
         self.configure()

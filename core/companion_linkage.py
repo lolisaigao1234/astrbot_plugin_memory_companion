@@ -368,7 +368,9 @@ class CompanionMemoryLinkage:
                         candidate_ids,
                         include_core_limit=core_quota,
                     )
-        raw = await reader(scope, limit=limit)
+        # Her own Watches follow the same switch as her self timeline elsewhere.
+        raw = await reader(scope, limit=limit,
+                           include_watches=config.bool("visibility.allow_self_timeline_everywhere", True))
         revision = await store.memory_revision()
         source_revision = await store.source_revision()
         if (str(raw.get("memory_revision")) != revision
@@ -421,7 +423,7 @@ class CompanionMemoryLinkage:
             items.append({"id": _clean(record.id, 120), "content": content,
                 "occurred_at": _clean(record.occurred_at or record.created_at, 40),
                 "source": "memory_companion", "source_session_id": record.session_id,
-                "source_user_id": provenance.get("user_id") or (
+                "source_user_id": provenance["user_id"] if "user_id" in provenance else (
                     record.subject.id if record.subject.kind == "user" else record.object.id),
                 "source_bot_id": provenance.get("owner_bot_id", record.owner_bot_id),
                 "source_original_bot_id": record.owner_bot_id})
