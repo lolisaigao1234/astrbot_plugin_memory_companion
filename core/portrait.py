@@ -36,36 +36,106 @@ PURPOSE_RESULT_CODES = {
     "disclose_to_third_party": "portrait_third_party_forbidden",
 }
 
-_SENSITIVE_TOKENS = (
-    "疾病", "病史", "病情", "病历", "生病", "患病", "看病", "过敏", "治疗", "药物",
-    "用药", "吃药", "服药", "医院", "政治", "宗教", "信仰", "性别", "性取向",
-    "性生活", "性行为", "性经历", "性病", "性侵", "性骚扰", "住址", "地址", "定位",
-    "行程", "财务", "工资", "密码", "账号", "身份证", "创伤", "自杀",
+PORTRAIT_OWNER_SENSITIVITY_OVERRIDE_CONFIG_KEY = (
+    "portrait.portrait_allow_owner_sensitivity_override"
 )
+# Hard A-class safety/crisis/credential/PII privacy floor only.  Broad topic
+# classification (food, hobbies, work, daily routines, communication tone) is
+# handled by the summarizer LLM's `sensitivity` and `cross_scene_safe` fields.
+# lexicon-guard: allow(A_SAFETY, reason="Unconditional acute self-harm, non-disclosure, and credential redline")
+_ALWAYS_HARD_SENSITIVE_TOKENS = (
+    "自杀", "轻生", "割腕", "绝对不要再提", "千万别跟任何人说", "严禁提及",
+    "密码", "身份证", "[redacted]", "password", "passwd", "api_key", "api-key",
+    "access_token", "refresh_token", "private_key", "client_secret", "密钥", "秘钥",
+)
+_OWNER_OVERRIDE_ALLOWED_DIMENSIONS = frozenset(
+    {
+        "preferred_address",
+        "communication_preference",
+        "preference",
+        "dietary_restriction",
+        "allergy",
+        "medical",
+        "health",
+        "address",
+        "location",
+        "residence",
+        "trip",
+        "travel",
+        "schedule",
+        "occupation",
+        "education",
+        "work",
+        "school",
+    }
+)
+# lexicon-guard: allow(A_SAFETY, reason="Acute self-harm and explicit non-disclosure privacy redline")
 _HARD_RESTRICTED_TOKENS = (
     "自杀", "轻生", "割腕", "绝对不要再提", "千万别跟任何人说", "严禁提及",
 )
-_HARD_PRIVATE_CROSS_SCENE_DENY = (
-    "住址", "地址", "定位", "工资", "月薪", "房贷", "密码", "身份证",
-    "健康", "病史", "疾病", "过敏", "恋人", "前任", "工作", "上班", "学校",
+# lexicon-guard: allow(A_SAFETY, reason="Hard PII, medical, financial, crisis, and sexual-privacy redline floor")
+_HARD_PII_SAFETY_TOKENS = (
+    "疾病", "病史", "病情", "病历", "生病", "患病", "看病", "过敏", "治疗", "药物",
+    "用药", "吃药", "服药", "医院", "政治", "宗教", "信仰", "性别", "性取向",
+    "性生活", "性行为", "性经历", "性病", "性侵", "性骚扰", "住址", "地址", "定位",
+    "行程", "财务", "工资", "月薪", "房贷", "银行卡", "密码", "账号", "身份证",
+    "创伤", "自杀", "轻生", "割腕",
 )
-_CROSS_SCENE_PREFERENCE_MARKERS = (
-    "吃", "喝", "食物", "料理", "烤肉", "火锅", "甜品", "咖啡", "茶",
-    "音乐", "歌曲", "乐队", "电影", "影视", "剧", "动漫", "游戏", "桌游",
-    "画画", "阅读", "摄影", "跑步", "运动",
-)
-_CROSS_SCENE_COMMUNICATION_MARKERS = (
-    "简短", "详细", "直接", "委婉", "表情", "emoji", "中文", "英文", "日文",
-    "语言", "语气", "称呼", "沟通", "回复",
-)
-_CROSS_SCENE_DENY_MARKERS = (
-    "工作", "上班", "学习", "学校", "凌晨", "早上", "晚上", "睡", "作息",
-    "地点", "住", "城市", "家", "朋友", "恋人", "健康",
-)
+_CROSS_SCENE_ALLOWED_DIMENSIONS = frozenset({
+    "preferred_address",
+    "communication_preference",
+    "preference",
+    "dietary_restriction",
+})
 
 
 def _text(value: Any, limit: int = 240) -> str:
     return clean_text(value, limit) if value is not None else ""
+
+
+def is_private_portrait_scope(scope: Any) -> bool:
+    """Return True strictly for private scopes; empty and group scopes stay fail-closed."""
+    normalized = _text(scope, 80).lower()
+    return normalized == "private" or normalized.startswith(("private@", "private:"))
+
+
+def portrait_owner_sensitivity_override_enabled(config: Any, *, scope: Any = "") -> bool:
+    """Return True only when private owner explicitly opted into sensitivity override.
+
+    Group scopes ALWAYS return False so multi-user privacy isolation remains fail-closed.
+    """
+    if not is_private_portrait_scope(scope) or config is None:
+        return False
+    bool_fn = getattr(config, "bool", None)
+    if callable(bool_fn):
+        for key in (
+            PORTRAIT_OWNER_SENSITIVITY_OVERRIDE_CONFIG_KEY,
+            "portrait.allow_owner_sensitivity_override",
+            "portrait_allow_owner_sensitivity_override",
+        ):
+            try:
+                if bool(bool_fn(key, False)):
+                    return True
+            except Exception:
+                continue
+        return False
+    if isinstance(config, dict):
+        if bool(config.get("portrait_allow_owner_sensitivity_override")):
+            return True
+        portrait_cfg = config.get("portrait")
+        if isinstance(portrait_cfg, dict):
+            return bool(
+                portrait_cfg.get("portrait_allow_owner_sensitivity_override")
+                or portrait_cfg.get("allow_owner_sensitivity_override")
+            )
+    return False
+
+
+def _has_hard_safety_or_credential_redline(raw: str) -> bool:
+    lowered = raw.lower()
+    if any(token in lowered for token in _ALWAYS_HARD_SENSITIVE_TOKENS):
+        return True
+    return redact_sensitive_text(raw) != raw
 
 
 def normalized_claim_hash(dimension: Any, claim: Any) -> str:
@@ -98,9 +168,21 @@ def statement_fingerprint(text: Any) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest() if normalized else ""
 
 
-def classify_sensitivity(claim: Any) -> str:
-    text = _text(claim, 160).lower()
-    if any(token.lower() in text for token in _SENSITIVE_TOKENS):
+def classify_sensitivity(
+    claim: Any,
+    *,
+    scope: str = "",
+    portrait_allow_owner_sensitivity_override: bool = False,
+) -> str:
+    raw = _text(claim, 2000)
+    if not raw:
+        return LOW_SENSITIVITY
+    if _has_hard_safety_or_credential_redline(raw):
+        return "high"
+    if portrait_allow_owner_sensitivity_override and is_private_portrait_scope(scope):
+        return LOW_SENSITIVITY
+    text = raw.lower()
+    if any(token.lower() in text for token in _HARD_PII_SAFETY_TOKENS):
         return "high"
     return LOW_SENSITIVITY
 
@@ -115,14 +197,35 @@ def normalize_memory_sensitivity(value: Any) -> str:
     return cleaned if cleaned in MEMORY_SENSITIVITY_LEVELS else ""
 
 
-def escalate_portrait_sensitivity(llm_sensitivity: Any, claim: Any) -> str:
-    """Monotonic fail-closed portrait sensitivity: max(LLM, deterministic)."""
-    det = classify_sensitivity(claim)
+def escalate_portrait_sensitivity(
+    llm_sensitivity: Any,
+    claim: Any,
+    *,
+    scope: str = "",
+    portrait_allow_owner_sensitivity_override: bool = False,
+) -> str:
+    """Monotonic fail-closed portrait sensitivity: max(LLM, deterministic).
+
+    When ``portrait_allow_owner_sensitivity_override=True`` in a private scope,
+    the deterministic floor only enforces hard safety/credential redlines so
+    private owners can opt into recalling allergy/medical/address/trip facts.
+    Group scopes ignore the override and remain strictly fail-closed.
+    """
+    det = classify_sensitivity(
+        claim,
+        scope=scope,
+        portrait_allow_owner_sensitivity_override=portrait_allow_owner_sensitivity_override,
+    )
     llm = normalize_portrait_sensitivity(llm_sensitivity) or LOW_SENSITIVITY
     return llm if _PORTRAIT_SENSITIVITY_RANK[llm] >= _PORTRAIT_SENSITIVITY_RANK[det] else det
 
 
-def deterministic_memory_sensitivity(text: Any, *, scope: str = "") -> str:
+def deterministic_memory_sensitivity(
+    text: Any,
+    *,
+    scope: str = "",
+    portrait_allow_owner_sensitivity_override: bool = False,
+) -> str:
     """Deterministic privacy floor for memories; never downgraded by LLM output."""
     raw = _text(text, 2000)
     if not raw:
@@ -130,10 +233,13 @@ def deterministic_memory_sensitivity(text: Any, *, scope: str = "") -> str:
     lowered = raw.lower()
     if any(token in lowered for token in _HARD_RESTRICTED_TOKENS):
         return "restricted"
-    if redact_sensitive_text(raw) != raw:
+    if _has_hard_safety_or_credential_redline(raw):
         return "private"
-    if _text(scope, 24).lower() == "private" and any(token.lower() in lowered for token in _SENSITIVE_TOKENS):
-        return "private"
+    if is_private_portrait_scope(scope):
+        if portrait_allow_owner_sensitivity_override:
+            return "internal"
+        if any(token.lower() in lowered for token in _HARD_PII_SAFETY_TOKENS):
+            return "private"
     return "internal"
 
 
@@ -143,10 +249,15 @@ def escalate_memory_sensitivity(
     *,
     scope: str = "",
     floor: str = "internal",
+    portrait_allow_owner_sensitivity_override: bool = False,
 ) -> str:
     """Monotonic fail-closed memory sensitivity: max(LLM, deterministic, floor)."""
     llm = normalize_memory_sensitivity(llm_sensitivity) or "internal"
-    det = deterministic_memory_sensitivity(text, scope=scope)
+    det = deterministic_memory_sensitivity(
+        text,
+        scope=scope,
+        portrait_allow_owner_sensitivity_override=portrait_allow_owner_sensitivity_override,
+    )
     base = normalize_memory_sensitivity(floor) or "internal"
     return max((llm, det, base), key=lambda level: _MEMORY_SENSITIVITY_RANK[level])
 
@@ -158,6 +269,8 @@ def cross_scene_whitelisted_fact(
     sensitivity: Any,
     source_scope: Any,
     llm_cross_scene_safe: bool | None = None,
+    target_scope: Any = "",
+    portrait_allow_owner_sensitivity_override: bool = False,
 ) -> bool:
     """Return whether a fact may leave its source scope for its own subject.
 
@@ -167,49 +280,74 @@ def cross_scene_whitelisted_fact(
     When ``llm_cross_scene_safe`` is supplied by the summarizer, ``False``
     always tightens (denies), while ``True`` allows benign preferences/dietary
     facts only if sensitivity is ``low`` and no hard private-domain markers hit.
+
+    When ``portrait_allow_owner_sensitivity_override=True`` for a private source
+    scope and an explicit private ``target_scope`` is provided, owner-opted
+    personal facts (allergy, medical, address, trip) are no longer hard-locked
+    by ``_HARD_PRIVATE_CROSS_SCENE_DENY`` while credentials and crisis redlines
+    remain strictly blocked. Empty ``target_scope`` (global ``self_low_global``
+    persistence) and group ``target_scope`` NEVER receive the override so
+    private personal facts can never leak into group scopes.
     """
     normalized_scope = _text(source_scope, 80)
-    if (
-        _text(sensitivity, 24) != LOW_SENSITIVITY
-        or not (normalized_scope == "private" or normalized_scope.startswith("private@"))
-    ):
+    if not is_private_portrait_scope(normalized_scope):
         return False
     if llm_cross_scene_safe is False:
         return False
+    normalized_target = _text(target_scope, 80).lower()
+    target_is_explicit_private = bool(
+        normalized_target and is_private_portrait_scope(normalized_target)
+    )
+    effective_override = bool(
+        portrait_allow_owner_sensitivity_override and target_is_explicit_private
+    )
+
+    normalized_sensitivity = _text(sensitivity, 24).lower()
     normalized_dimension = _text(dimension, 80).lower()
-    summary = _text(claim_summary, 180).lower()
+    raw_summary = _text(claim_summary, 2000)
+    summary = raw_summary.lower()
     if not summary:
         return False
-    if llm_cross_scene_safe is True:
-        if any(marker in summary for marker in _HARD_PRIVATE_CROSS_SCENE_DENY):
+    if _has_hard_safety_or_credential_redline(raw_summary):
+        return False
+
+    if effective_override:
+        if normalized_sensitivity not in {LOW_SENSITIVITY, "sensitive"}:
             return False
-        if normalized_dimension in {
-            "preferred_address",
-            "communication_preference",
-            "preference",
-            "dietary_restriction",
-        }:
+        if llm_cross_scene_safe is True:
+            return normalized_dimension in _OWNER_OVERRIDE_ALLOWED_DIMENSIONS
+        if normalized_sensitivity == LOW_SENSITIVITY and normalized_dimension in _OWNER_OVERRIDE_ALLOWED_DIMENSIONS:
             return True
         return False
-    if any(marker in summary for marker in _CROSS_SCENE_DENY_MARKERS):
+
+    if normalized_sensitivity != LOW_SENSITIVITY:
         return False
-    if normalized_dimension == "preferred_address":
-        return True
-    if normalized_dimension == "communication_preference":
-        return any(marker in summary for marker in _CROSS_SCENE_COMMUNICATION_MARKERS)
-    if normalized_dimension == "preference":
-        return any(marker in summary for marker in _CROSS_SCENE_PREFERENCE_MARKERS)
-    return False
+    if classify_sensitivity(raw_summary) != LOW_SENSITIVITY:
+        return False
+    if llm_cross_scene_safe is True:
+        return normalized_dimension in _CROSS_SCENE_ALLOWED_DIMENSIONS
+    # Fail closed when LLM did not explicitly certify cross_scene_safe, except
+    # low-sensitivity preferred_address which carries no private domain payload.
+    return normalized_dimension == "preferred_address"
 
 
-def extract_explicit_candidates(text: Any) -> list[dict[str, Any]]:
+def extract_explicit_candidates(
+    text: Any,
+    *,
+    scope: str = "",
+    high_precision_only: bool = False,
+    portrait_allow_owner_sensitivity_override: bool = False,
+) -> list[dict[str, Any]]:
     """Extract only self-contained first-person statements without context text."""
     own_text = strip_forward_digest_segments(text)
     if not own_text:
         return []
     results: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for candidate in extract_profile_candidates(own_text):
+    for candidate in extract_profile_candidates(
+        own_text,
+        high_precision_only=high_precision_only,
+    ):
         dimension = _text(candidate.get("profile_dimension"), 80)
         kind = _text(candidate.get("kind"), 40)
         value = _text(candidate.get("profile_value"), 80)
@@ -237,7 +375,11 @@ def extract_explicit_candidates(text: Any) -> list[dict[str, Any]]:
             or "multi",
             "normalized_claim_hash": claim_hash,
             "claim_summary": summary,
-            "sensitivity": classify_sensitivity(f"{value} {summary}"),
+            "sensitivity": classify_sensitivity(
+                f"{value} {summary}",
+                scope=scope,
+                portrait_allow_owner_sensitivity_override=portrait_allow_owner_sensitivity_override,
+            ),
             "producer_kind": "rule_explicit",
             "producer_version": "req036.rule.v2",
             "extractor": RULE_EXTRACTOR,
@@ -286,7 +428,11 @@ def build_evidence(
     }
 
 
-def portrait_access_decision(request: Any) -> dict[str, Any]:
+def portrait_access_decision(
+    request: Any,
+    *,
+    portrait_allow_owner_sensitivity_override: bool = False,
+) -> dict[str, Any]:
     """Return before candidate retrieval; callers must obey candidates_allowed."""
     errors = validate_portrait_request(request)
     if errors:
@@ -335,12 +481,22 @@ def portrait_access_decision(request: Any) -> dict[str, Any]:
             "errors": [],
             "max_sensitivity": "",
         }
+    req_scope = _text(payload.get("scope"), 80)
+    ns_ctx = payload.get("namespace_context")
+    if isinstance(ns_ctx, dict):
+        ns_scope = _text(ns_ctx.get("source_scope") or ns_ctx.get("scope"), 80)
+        if ns_scope:
+            req_scope = ns_scope
+    effective_override = bool(
+        portrait_allow_owner_sensitivity_override
+        and is_private_portrait_scope(req_scope)
+    )
     return {
         "allowed": True,
         "candidates_allowed": True,
         "code": PURPOSE_RESULT_CODES.get(purpose, "bridge_contract_mismatch"),
         "errors": [],
-        "max_sensitivity": LOW_SENSITIVITY,
+        "max_sensitivity": "sensitive" if effective_override else LOW_SENSITIVITY,
     }
 
 
@@ -353,7 +509,8 @@ __all__ = [name for name in globals() if name.isupper() or name in {
     "build_evidence", "classify_sensitivity", "cross_scene_whitelisted_fact",
     "deterministic_memory_sensitivity", "escalate_memory_sensitivity",
     "escalate_portrait_sensitivity", "evidence_hash", "extract_explicit_candidates",
-    "normalize_memory_sensitivity", "normalize_portrait_sensitivity",
-    "normalized_claim_hash", "portrait_access_decision", "statement_fingerprint",
-    "suppression_key",
+    "is_private_portrait_scope", "normalize_memory_sensitivity",
+    "normalize_portrait_sensitivity", "normalized_claim_hash",
+    "portrait_access_decision", "portrait_owner_sensitivity_override_enabled",
+    "statement_fingerprint", "suppression_key",
 }]

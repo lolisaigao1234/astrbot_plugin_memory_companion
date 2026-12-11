@@ -359,6 +359,8 @@ class InjectionComposer:
         address_hint: str = "",
         recent_fact_context: str = "",
         recent_cross_window_context: str = "",
+        core_memory_delta: str = "",
+        core_memory_delta_records: list[MemoryRecord] | None = None,
         included_memory_ids: list[str] | None = None,
         core_memories: list[MemoryRecord] | None = None,
         core_memory_max_chars: int = DEFAULT_CORE_MEMORY_CHARS,
@@ -379,12 +381,15 @@ class InjectionComposer:
         self._current_group_id = clean_text(getattr(ctx, "group_id", ""), 120)
         results, slot_sections = self._filter_injection_results(results, slot_sections)
         core_memories = list(core_memories or [])
+        has_recent_fact = bool(clean_text(recent_fact_context, 16))
+        has_cross_window = bool(clean_text(recent_cross_window_context, 16))
+        has_core_delta = bool(clean_text(core_memory_delta, 16))
         if (
             not results
             and not core_memories
-            and not intent_context
-            and not recent_fact_context
-            and not recent_cross_window_context
+            and not has_recent_fact
+            and not has_cross_window
+            and not has_core_delta
             # A2：整轮只剩模糊印象时不提前返回空包，否则模糊印象永远无法注入。
             and not self.humanize_pending
             # 诊断开关打开时要能看见「这轮什么都没检索到」，否则这个开关等于没有。
@@ -509,10 +514,10 @@ class InjectionComposer:
                 if is_fact_content:
                     has_dynamic_fact_section = True
 
-        def add_priority_section(tag: str, value: str, value_limit: int, *, is_fact_content: bool = False) -> None:
+        def add_priority_section(tag: str, value: str, value_limit: int, *, is_fact_content: bool = False) -> bool:
             nonlocal has_dynamic_fact_section
             if not clean_text(value, value_limit):
-                return
+                return False
             limits = [value_limit, 720, 520, 360, 240, 160]
             for candidate_limit in dict.fromkeys(min(value_limit, item) for item in limits):
                 text = self._safe_text(self._redact_sensitive_text(value), candidate_limit)
@@ -524,11 +529,18 @@ class InjectionComposer:
                     lines.extend(block)
                     if is_fact_content:
                         has_dynamic_fact_section = True
-                    return
+                    return True
+            return False
 
         add_priority_section("recent_cross_window_context", recent_cross_window_context, 900, is_fact_content=True)
+        if add_priority_section("core_memory_delta", core_memory_delta, 600, is_fact_content=True):
+            for record in core_memory_delta_records or []:
+                if record.id not in included_memory_ids:
+                    included_memory_ids.append(record.id)
         add_optional_section("recent_fact_context", recent_fact_context, 700, is_fact_content=True)
-        add_optional_section("retrieval_intent", intent_context, 240, is_fact_content=True)
+        # retrieval_intent 是检索路由/话题提示而非实际召回的记忆事实，
+        # 不得在 count==0 时单独撑起空壳 <MemoryCompanion-Context>。
+        add_optional_section("retrieval_intent", intent_context, 240, is_fact_content=False)
         if time_context:
             add_optional_section("time_window", f"以下资料限定在 {clean_text(time_context, 80)} 的相关记忆与时间线。", 120)
         if compact_memory:
@@ -580,14 +592,23 @@ class InjectionComposer:
                 lines.append(fallback)
             else:
                 fallback = ""
+        fuzzy_records: dict[str, MemoryRecord] = {}
         fuzzy_lines = [] if rest_check_hint else self._build_fuzzy_impression_lines(
             base_lines=lines,
             closing_lines=closing_lines,
             inner_limit=inner_limit,
+            included_memory_ids=included_memory_ids,
+            rendered_records=fuzzy_records,
         )
         if fuzzy_lines:
             lines.extend(fuzzy_lines)
-        if skip_empty_context and not memory_lines and not fuzzy_lines and not has_dynamic_fact_section and not fallback:
+        if (
+            (skip_empty_context or not results)
+            and not memory_lines
+            and not fuzzy_lines
+            and not has_dynamic_fact_section
+            and not fallback
+        ):
             return ""
         lines.extend(closing_lines)
 
@@ -598,6 +619,8 @@ class InjectionComposer:
             text = self._minimal_body(ctx, inner_limit, has_results=bool(results))
         records = {item.memory.id: item.memory for item in results}
         records.update({item.id: item for item in core_memories})
+        records.update({item.id: item for item in core_memory_delta_records or []})
+        records.update(fuzzy_records)
         rendered_refs: list[dict[str, Any]] = []
         for memory_id in included_memory_ids:
             record = records.get(memory_id)
@@ -894,6 +917,8 @@ class InjectionComposer:
         base_lines: list[str],
         closing_lines: list[str],
         inner_limit: int,
+        included_memory_ids: list[str] | None = None,
+        rendered_records: dict[str, MemoryRecord] | None = None,
     ) -> list[str]:
         """A2：把 uncertain 候选渲染成「模糊印象」区块。
 
@@ -915,19 +940,28 @@ class InjectionComposer:
             return len("\n".join([*base_lines, *candidate, *closing_lines])) <= inner_limit
 
         lines = list(opening)
+        seen_ids = set(included_memory_ids) if included_memory_ids is not None else set()
         for entry in entries:
             age_days = entry.get("age_days")
             if isinstance(age_days, (int, float)):
                 age_label = f"大约 {int(age_days)} 天前"
             else:
                 age_label = "具体时间想不起"
-            gist = self._fuzzy_gist(entry.get("item"), limit=item_limit)
+            item = entry.get("item")
+            gist = self._fuzzy_gist(item, limit=item_limit)
             if not gist:
                 continue
             candidate_line = f"- {age_label}，隐约记得：{gist}（细节不确定，可向对方求证）"
             if not fits([*lines, candidate_line, *closing]):
                 break
             lines.append(candidate_line)
+            memory = getattr(item, "memory", None)
+            if isinstance(memory, MemoryRecord) and memory.id:
+                if included_memory_ids is not None and memory.id not in seen_ids:
+                    included_memory_ids.append(memory.id)
+                    seen_ids.add(memory.id)
+                if rendered_records is not None:
+                    rendered_records[memory.id] = memory
         if len(lines) <= len(opening):
             return []
         return [*lines, *closing]
@@ -954,34 +988,6 @@ class InjectionComposer:
 
     def _append_memory_item(self, lines: list[str], item: SearchResult, *, slot_name: str, compact: bool = False) -> None:
         lines.append(self._memory_item_line(item, slot_name=slot_name, compact=compact))
-
-    @staticmethod
-    def _select_relevant_facts(
-        facts: list[Any],
-        *,
-        query: str = "",
-        limit: int = 4,
-    ) -> list[str]:
-        """Put the facts this question is about first.
-
-        Without a query every fact keeps its stored order, so the one that
-        matters can lose the character budget to whatever happened to be
-        written first.
-        """
-        cleaned = [clean_text(value, 120) for value in facts]
-        cleaned = [value for value in cleaned if value]
-        if not cleaned:
-            return [], []
-        terms = [term for term in message_terms(clean_text(query, 400), limit=24) if len(term) >= 2]
-        if not terms:
-            return cleaned[:limit]
-        return sorted(
-            cleaned,
-            key=lambda value: (
-                -sum(1 for term in terms if term in value),
-                cleaned.index(value),
-            ),
-        )[:limit]
 
     def _memory_item_line(
         self,
@@ -1607,6 +1613,12 @@ class InjectionComposer:
             hints.append("对方此刻比较脆弱；如果记忆中有安慰、陪伴、被接住的经历，用更温柔的语气自然融入，不要像查档案一样翻旧事。")
         elif emotional_tone == "distressed":
             hints.append("对方此刻情绪激动；记忆只用来理解为什么，不要急着翻旧账或讲道理；先接住情绪再考虑是否提及相关记忆。")
+        elif emotional_tone == "stressed":
+            hints.append("对方此刻压力较大或偏疲惫；记忆以轻量体贴为主，不要一次翻出太多琐碎旧事或说教，避免加重对方负担。")
+        elif emotional_tone == "upset":
+            hints.append("对方此刻有些委屈、难过或烦躁；记忆只用来理解背景，先接住情绪再决定是否轻提相关经历，不要急着翻旧账或讲道理。")
+        elif emotional_tone == "distant":
+            hints.append("对方此刻语气偏冷淡或保持距离；记忆以克制、低打扰为先，不要过度热情地主动套近乎或硬翻亲密旧事。")
         elif emotional_tone == "nostalgic":
             hints.append("对方此刻在回忆过去；如果有相关记忆，可以自然接上，用“我也记得”的语气而不是“根据记录”的语气。")
         elif emotional_tone == "warm":

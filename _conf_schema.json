@@ -90,7 +90,12 @@
           "summary_first",
           "explicit_only"
         ],
-        "default": "hybrid"
+        "labels": [
+          "混合模式：即时抽取 + 阶段总结（hybrid）",
+          "阶段总结优先：由模型统一整理长期记忆（summary_first）",
+          "仅显式记住：仅保存明确要求记住的内容（explicit_only）"
+        ],
+        "default": "summary_first"
       },
       "record_relationship_edges": {
         "description": "记录关系边",
@@ -115,6 +120,20 @@
         "hint": "留空表示只用内置来源：游戏内消息按 mc- 前缀判为 minecraft，QQ 平台族判为 qq。需要接入第三方来源时填 JSON 数组，例如 [{\"name\":\"discord\",\"message_id_prefixes\":[\"dc-\"],\"platforms\":[\"discord\"]}]。name 只能用 2-32 位小写字母、数字、下划线或连字符（首字符为字母），unknown 与 mixed 是状态保留值、不能注册；message_id_prefixes 按最长前缀优先匹配；platforms 在内置 QQ 平台族之上覆盖。写错（非法 JSON、名字不合法）只会忽略该条目并回落到内置来源，不影响捕获；本项只影响之后新写入的来源标记。",
         "type": "string",
         "default": ""
+      },
+      "write_gate_engine": {
+        "description": "写入与伤痕智能门控引擎",
+        "hint": "控制写入显著性、记忆反应分类与伤痕场景敏感度门控。auto_jev（推荐）在 AstrBot 配置了 Laya / Gemini Decision 快速决策模型时自动启用，未配置或仅配置付费决策模型时零延迟静默回退本地规则；rules_only 强制仅使用本地确定性规则，不发起任何外部模型调用。",
+        "type": "string",
+        "options": [
+          "auto_jev",
+          "rules_only"
+        ],
+        "labels": [
+          "智能自动：有快速决策模型时自动启用，否则回退本地规则（auto_jev · 推荐）",
+          "仅本地规则：纯本地零网络调用（rules_only）"
+        ],
+        "default": "auto_jev"
       }
     }
   },
@@ -262,6 +281,12 @@
           "max": 500,
           "step": 1
         }
+      },
+      "portrait_allow_owner_sensitivity_override": {
+        "description": "私聊允许用户放开敏感画像召回",
+        "type": "bool",
+        "default": false,
+        "hint": "默认关闭（保守隔离）。开启后仅在私聊本人范围内放开过敏/医疗/地址/行程等个人事实的敏感度硬锁，群聊隐私隔离与凭证/安全红线始终保持默认拦截。"
       }
     }
   },
@@ -519,6 +544,24 @@
           "step": 1
         }
       },
+      "structured_output_mode": {
+        "description": "结构化输出模式",
+        "hint": "控制记忆总结、睡眠衰减、审计与历史导入调用模型时的 JSON 结构化输出协议。auto（推荐）按服务商自动探测 L1 严格 Schema → L2 JSON 对象 / Gemini JSON / Anthropic 工具 → L3 提示词解析，并用 30 分钟负能力缓存避免重复报错；json_schema 优先启用严格 Schema 字段约束；json_object 强制使用广泛兼容的 JSON 对象模式；off 关闭原生结构化约束，仅依赖提示词与本地解析器。",
+        "type": "string",
+        "options": [
+          "auto",
+          "json_schema",
+          "json_object",
+          "off"
+        ],
+        "labels": [
+          "智能自动：按服务商逐级探测并缓存能力（auto · 推荐）",
+          "严格 Schema 约束（json_schema）",
+          "通用 JSON 对象模式（json_object）",
+          "关闭原生约束：仅靠提示词与解析器（off）"
+        ],
+        "default": "auto"
+      },
       "evidence_events": {
         "description": "证据事件条数",
         "hint": "长期总结记忆中最多保留多少条原始时间线事件作为 evidence，便于排查总结来源。",
@@ -717,9 +760,22 @@
   },
   "historical_chat_import": {
     "description": "历史对话整理导入",
-    "hint": "上传 UTF-8 对话文本，确认用户/Bot 身份后按时间和会话片段逐步整理；原始时间线默认永久保留，并支持暂停、恢复和整批回滚。",
+    "hint": "支持导入 TXT/LOG/Markdown、QQChatExporter JSON 与 Telegram Desktop 官方 result.json（单会话/多会话）；大文件自动分片上传并支持 data/ 白名单本地直读，原始时间线默认永久保留且支持暂停、恢复和整批回滚。",
     "type": "object",
     "items": {
+      "max_upload_mb": {
+        "description": "历史聊天导入单文件大小上限 (MB)",
+        "hint": "允许通过浏览器上传或本地路径直读的历史聊天文件最大体积（MiB）。默认 32 MiB，支持 8–128 MiB；超过 4 MiB 时面板会自动分片上传以绕过宿主请求体限制。",
+        "type": "int",
+        "default": 32,
+        "min": 8,
+        "max": 128,
+        "slider": {
+          "min": 8,
+          "max": 128,
+          "step": 4
+        }
+      },
       "max_retries": {
         "description": "片段失败重试次数",
         "hint": "单个历史会话片段连续失败达到该次数后暂停整个批次，保留已完成进度。",
@@ -917,6 +973,11 @@
           "basic",
           "rerank"
         ],
+        "labels": [
+          "智能自动：有重排模型时自动启用（auto · 推荐）",
+          "基础检索：语义 + 关键词，不调用重排（basic）",
+          "强制重排：优先调用重排模型（rerank）"
+        ],
         "default": "auto"
       },
       "rerank_provider_id": {
@@ -1011,6 +1072,11 @@
           "minecraft",
           "qq"
         ],
+        "labels": [
+          "不分主次（equal · 默认）",
+          "游戏内记忆优先（minecraft）",
+          "QQ 聊天记忆优先（qq）"
+        ],
         "default": "equal"
       },
       "source_surface_weight": {
@@ -1028,22 +1094,22 @@
       },
       "recall_latency_budget_ms": {
         "description": "召回延迟预算（毫秒）",
-        "hint": "每轮召回的时间预算。超预算后跳过可选的模型调用（精排），但候选数量不变——变慢的是排序质量，不是召回内容。想提速请用这一项，而不是调低注入条数：调低条数会直接删掉这个插件存在的意义。0 表示不限制，推荐 1800 毫秒避免高负载下触发钩子超时。",
+        "hint": "每轮召回的精排延迟预算。超预算后跳过可选的模型调用（精排），但候选数量不变——变慢的是排序质量，不是召回内容。填 0 表示自动跟随「性能调优」档位默认（省资源 1200ms / 均衡 1800ms / 高性能 2200ms / 慢盘兼容 3000ms）；填写 500–8000 正整数可手动固定预算。",
         "type": "int",
-        "default": 1800,
+        "default": 0,
         "min": 0,
-        "max": 5000,
+        "max": 8000,
         "slider": {
           "min": 0,
-          "max": 5000,
+          "max": 8000,
           "step": 100
         }
       },
       "query_vector_cache_ttl_seconds": {
         "description": "问句向量缓存秒数",
-        "hint": "开启向量检索时，每轮都要为当前问题算一次向量。同一句话重复追问是很常见的，这里按 TTL 缓存，避免重复的模型调用。0 表示关闭，推荐 120 秒。",
+        "hint": "开启向量检索时，每轮都要为当前问题算一次向量。同一句话重复追问是很常见的，这里按 TTL 缓存，避免重复的模型调用。0 表示关闭，推荐 30 秒。",
         "type": "float",
-        "default": 120.0,
+        "default": 30.0,
         "min": 0.0,
         "max": 600.0,
         "slider": {
@@ -1177,7 +1243,7 @@
       },
       "embedding_background_concurrency": {
         "description": "向量后台并发",
-        "hint": "后台新增记忆和批量补索引共用的最大并发数，建议 1-3。",
+        "hint": "后台新增记忆和批量补索引共用的最大并发数；填 0 表示自动跟随「性能调优」档位默认，建议 1–4。",
         "type": "int",
         "default": 2,
         "min": 0,
@@ -1267,6 +1333,10 @@
         "options": [
           "float32",
           "float16"
+        ],
+        "labels": [
+          "标准精度：精度无损、空间减半（float32 · 推荐）",
+          "半精度省流：空间直降 75%、适合低配机（float16）"
         ]
       },
       "vector_snapshot_cache_mb": {
@@ -1305,7 +1375,7 @@
         "description": "重排熔断冷却秒数",
         "hint": "触发重排熔断后跳过重排请求的时间窗口（秒），到期后放行单次探针尝试恢复，成功即解除熔断。",
         "type": "float",
-        "default": 60.0,
+        "default": 30.0,
         "min": 5.0,
         "max": 600.0,
         "slider": {
@@ -1565,9 +1635,9 @@
       },
       "hook_request_budget_seconds": {
         "description": "注入钩子超时预算（秒）",
-        "hint": "只计插件本地工作，不含插件发起的模型调用等待。默认 2 秒，上限 8 秒；填 0、负数或非法值按默认值处理，低于 0.1 秒按 0.1 秒下限处理。预算耗尽时照常放行主回复，并且只尝试复用 30 秒内、Bot/人格/用户/场景完全一致的人物卡缓存；冷缓存不会查数据库或重试检索。",
+        "hint": "只计插件本地工作，不含插件发起的模型调用等待。填 0、负数或非法值表示自动跟随「性能调优」档位默认（省资源 2 秒 / 均衡与高性能 3 秒 / 慢盘兼容 5 秒；未启用性能档位时兜底默认 3 秒）；填写 0.1–8.0 秒正数可手动固定上限，低于 0.1 秒按 0.1 秒下限处理。预算耗尽时照常放行主回复，并且只尝试复用 30 秒内、Bot/人格/用户/场景完全一致的人物卡缓存；冷缓存不会查数据库或重试检索。",
         "type": "float",
-        "default": 2.0,
+        "default": 0.0,
         "min": 0.0,
         "max": 8.0,
         "slider": {
@@ -1673,16 +1743,34 @@
         "default": true
       },
       "capture_group_messages": {
-        "description": "记录群聊普通发言",
-        "hint": "开启后群聊里 @ 机器人、回复机器人或命中关键词的发言会写入记忆，私聊时才能想起群里聊过的事；默认开启，群聊普通闲聊仍不记录。",
+        "description": "记录群聊消息",
+        "hint": "默认开启。开启后按下方「群聊采集模式」记录群聊对话（默认「互动前后滑窗」，静默群零落库，互动时自动补全前后语境）；关闭后不再采集群聊观察消息。",
         "type": "bool",
         "default": true
       },
+      "group_capture_mode": {
+        "description": "群聊采集模式",
+        "hint": "控制群聊消息的采集范围（仅在已开启「记录群聊消息」时生效）。「互动前后滑窗」（推荐默认）：平时仅在内存轻缓冲最近几句、静默群零落库零消耗，一旦有人 @ 她、回复她或她主动插话，立即按序记录前 5 分钟最多 8 条群聊铺垫与后 3 分钟最多 6 条群友接话；「全群旁听模式」：记录白名单群内所有正常群友发言（受每小时预算保护）；「仅直呼模式」：严格只记 @ 她、回复她、唤醒前缀或关键词命中的发言，适合超大水群极致省流。",
+        "type": "string",
+        "options": [
+          "auto",
+          "engaged_window",
+          "all_active",
+          "directed_only"
+        ],
+        "labels": [
+          "自动（沿用已有设置，新安装使用互动前后滑窗）",
+          "互动前后滑窗（推荐默认 · 静默群零消耗，互动前后自动补全语境）",
+          "全群旁听模式（记录群内所有正常群友发言）",
+          "仅直呼模式（仅记录 @ 或回复她的发言，适合超大水群）"
+        ],
+        "default": "auto"
+      },
       "group_capture_engagement_only": {
-        "description": "群聊只记与 Bot 相关的话",
-        "hint": "开启时，群聊只有 @Bot、回复 Bot、唤醒前缀或关键词命中的发言会被记录；关闭则记录群里所有文本发言（仅在已开启「记录群聊普通发言」时生效）。",
+        "description": "旧版群聊采集设置",
         "type": "bool",
-        "default": true
+        "default": null,
+        "invisible": true
       },
       "group_capture_keywords": {
         "description": "群聊采集关键词",
@@ -2005,6 +2093,11 @@
           "guarded_companion",
           "companion_augmented"
         ],
+        "labels": [
+          "按当前消息检索：默认最稳妥（current_message）",
+          "带保护的陪伴协同：主题相关时扩展（guarded_companion）",
+          "陪伴上下文增强：旧式直接拼接（companion_augmented）"
+        ],
         "default": "current_message"
       },
       "include_intent_diagnostics": {
@@ -2244,14 +2337,14 @@
         "default": true
       },
       "enable_p5_b1_recall_gate": {
-        "description": "启用 P5-B1 召回闸门",
-        "hint": "默认关闭。开启后普通记忆注入和主动 recall 需要陪伴侧当前请求的一次性 attestation；无效时返回明确 degraded。",
+        "description": "联动记忆读取强校验（高级）",
+        "hint": "默认关闭，普通用户无需开启。开启后，普通记忆注入与主动检索会要求陪伴插件附带本轮一次性联动凭证；凭证缺失或失效时将自动回退为安全降级状态，不影响其他配置中的语义召回门控。",
         "type": "bool",
         "default": false
       },
       "enable_p5_b1_bridge_gate": {
-        "description": "启用 P5-B1 Bridge 闸门",
-        "hint": "默认关闭。开启后 Bridge 搜索、上下文和序列化入口需要一次性 attestation；不会删除原版娱乐写入。",
+        "description": "跨插件接口调用强校验（高级）",
+        "hint": "默认关闭，普通用户无需开启。开启后，外部插件经跨插件桥接执行搜索、上下文读取或数据序列化时需提供本轮一次性联动凭证；不会删除已有互动或娱乐写入。",
         "type": "bool",
         "default": false
       },
@@ -2572,6 +2665,10 @@
           "auto",
           "pending"
         ],
+        "labels": [
+          "直接生效：导入后立即参与召回（auto）",
+          "进入待复核：人工确认后再召回（pending）"
+        ],
         "default": "auto"
       }
     }
@@ -2739,7 +2836,7 @@
         "description": "自动清理已归档记忆的冷图谱边",
         "hint": "开启后，维护任务和一键瘦身会分批清理指向已归档或已删除记忆的知识图谱冷边及其孤立节点，避免知识图谱长期膨胀。",
         "type": "bool",
-        "default": false
+        "default": true
       },
       "retention_cleanup_limit": {
         "description": "保留清理单次上限",
@@ -2813,7 +2910,7 @@
       },
       "wal_checkpoint_min_bytes": {
         "description": "WAL 截断阈值（字节）",
-        "hint": "仅当 -wal 文件超过该大小时才尝试 TRUNCATE，最小 1MB。",
+        "hint": "仅当 -wal 文件超过该大小时才尝试 TRUNCATE；填 0 表示自动跟随「性能调优」档位默认，手动填写最小 2MB。",
         "type": "int",
         "default": 8388608,
         "min": 0,
@@ -3096,6 +3193,19 @@
           "step": 10
         }
       },
+      "memory_decay_timeout_seconds": {
+        "description": "衰减摘要超时秒数",
+        "hint": "睡眠衰减调用模型归并旧记忆碎片时的最长等待时间（秒），防止异常服务商无限挂起维护任务；0 表示自动跟随总结模型超时（上限 600 秒）。",
+        "type": "int",
+        "default": 120,
+        "min": 0,
+        "max": 600,
+        "slider": {
+          "min": 0,
+          "max": 600,
+          "step": 5
+        }
+      },
       "memory_decay_scan_limit": {
         "description": "衰减候选扫描池",
         "hint": "候选筛选前最多扫描的稳定记忆数；实际扫描至少为候选上限的 12 倍。",
@@ -3151,7 +3261,7 @@
       "profile": {
         "type": "string",
         "description": "性能档位",
-        "hint": "控制数据库缓存、内存映射、读连接池、向量精度与回复等待保护。auto 会自动识别本机与容器 cgroup 内存限额并推荐最稳妥档位。",
+        "hint": "控制数据库缓存、内存映射、读连接池、向量精度与回复等待保护。auto（推荐）自动识别本机与容器内存限额并匹配稳妥档位；eco 省资源防爆内存（1–2G 低配/容器）；balanced 均衡流畅（4–8G 日常主机）；turbo 全开缓存与并发（16G+ 大库）；compat 慢盘稳妥兼容（机械硬盘/NAS/弱网）。",
         "default": "auto",
         "options": [
           "auto",
@@ -3159,6 +3269,13 @@
           "balanced",
           "turbo",
           "compat"
+        ],
+        "labels": [
+          "智能自动：按本机与容器内存自动推荐（auto · 推荐）",
+          "省资源：适合 1–2G 低配云服 / Docker 容器（eco）",
+          "均衡推荐：适合 4–8G 日常主机（balanced）",
+          "高性能：适合 16G+ 桌面机与大记忆库（turbo）",
+          "慢盘稳妥兼容：适合机械硬盘 / NAS / 弱网（compat）"
         ]
       },
       "sqlite_cache_size_mb": {
@@ -3190,13 +3307,13 @@
       "sqlite_read_pool_size": {
         "type": "int",
         "description": "SQLite 并发读连接池数",
-        "hint": "0 表示跟随当前性能档位与 CPU 核心数自动缩放；手动填写 1–12 可指定并发只读连接数，保存后热切换。",
+        "hint": "0 按性能档位和 CPU 核心数自动设置。手动可选 1–4 路，保存后生效。旧配置超过 4 路时按 4 路运行。",
         "default": 0,
         "min": 0,
-        "max": 12,
+        "max": 4,
         "slider": {
           "min": 0,
-          "max": 12,
+          "max": 4,
           "step": 1
         }
       },
@@ -3209,6 +3326,11 @@
           "auto",
           "NORMAL",
           "FULL"
+        ],
+        "labels": [
+          "跟随性能档位（auto · 默认）",
+          "速度与安全兼顾（NORMAL · 推荐）",
+          "每次提交强刷磁盘防断电（FULL）"
         ]
       }
     }
@@ -3216,6 +3338,7 @@
   "identity": {
     "type": "object",
     "description": "跨平台身份",
+    "hint": "控制同一人物在不同聊天平台或账号下的身份识别与合并策略。",
     "items": {
       "merge_platform_accounts": {
         "type": "bool",
@@ -3305,7 +3428,7 @@
       "perf_tier": {
         "type": "string",
         "description": "记忆星图性能档位",
-        "hint": "follow_global 表示自动跟随全局「性能调优」档位（推荐）；也可单独为记忆星图指定省资源 / 均衡推荐 / 高性能 / 慢盘兼容档位，互不影响主记忆检索。",
+        "hint": "follow_global（推荐）自动跟随全局「性能调优」档位；也可单独为记忆星图指定 eco（省资源）/ balanced（均衡推荐）/ turbo（高性能）/ compat（慢盘兼容），互不影响主记忆检索。",
         "default": "follow_global",
         "options": [
           "follow_global",
@@ -3313,6 +3436,13 @@
           "balanced",
           "turbo",
           "compat"
+        ],
+        "labels": [
+          "跟随全局性能档位（follow_global · 推荐）",
+          "省资源：低配机 / 容器（eco）",
+          "均衡推荐：日常主机（balanced）",
+          "高性能：高配机 / 大记忆库（turbo）",
+          "慢盘稳妥兼容（compat）"
         ]
       },
       "max_vector_points": {
@@ -3360,6 +3490,44 @@
         "description": "星图后台自动预热",
         "hint": "开启后在后台错峰预热记忆星图缓存，打开星图可瞬时呈现；关闭则仅在手动进入星图时按需构建。",
         "default": true
+      }
+    }
+  },
+  "recall_gate": {
+    "type": "object",
+    "description": "语义召回门控",
+    "hint": "在短闲聊（20 字以内，如「嗯嗯」「哈哈」「晚安」）不需要查旧账时自动跳过重型长期记忆检索，降低回复延迟并减少无关旧事打断。开启后优先复用陪伴插件的意图汇总或共享 Laya 决策总线（无需重复配置 Laya），独立使用时自动尝试 AstrBot 决策提供商并安全降级到 0ms 本地规则。",
+    "items": {
+      "mode": {
+        "type": "string",
+        "description": "语义召回门控模式",
+        "hint": "对 20 字以内的简短日常寒暄判断是否需要触发长期记忆重检索：auto（默认）优先零开销复用陪伴插件的 TurnIntentBundle 与共享 Laya 决策总线，未安装时自动回退到 AstrBot 决策提供商，最终安全降级到 0ms 本地规则；laya_only 仅使用共享 Laya 总线或 AstrBot 决策提供商，不可用或熔断时默认放行召回；rules_only 仅使用 0ms 本地确定性规则，不发起网络调用；off 关闭门控，所有对话按原流程检索。",
+        "default": "auto",
+        "options": [
+          "auto",
+          "laya_only",
+          "rules_only",
+          "off"
+        ],
+        "labels": [
+          "智能自动：复用决策总线并安全降级（auto · 推荐）",
+          "仅用语义决策模型（laya_only）",
+          "仅用本地快速规则（rules_only）",
+          "关闭语义召回门控（off）"
+        ]
+      },
+      "timeout_seconds": {
+        "type": "float",
+        "description": "语义召回门控超时（秒）",
+        "hint": "调用共享 Laya 决策总线或 AstrBot 决策提供商时的单次等待上限（0.3–5.0 秒，默认 1.2 秒）。默认 1.2 秒可兼顾远程 Laya 服务网络往返，并由熔断器保护；任何超时或异常一律安全放行召回，绝不丢失真实记忆。",
+        "default": 1.2,
+        "min": 0.3,
+        "max": 5.0,
+        "slider": {
+          "min": 0.3,
+          "max": 5.0,
+          "step": 0.1
+        }
       }
     }
   }

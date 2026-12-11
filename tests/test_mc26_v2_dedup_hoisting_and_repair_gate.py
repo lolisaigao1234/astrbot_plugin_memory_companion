@@ -404,10 +404,14 @@ class HoistingLayer2KV7AndRepairGateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(MEMORY_CONTEXT_RULES_HEADER, req_cmd.system_prompt)
                 self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_cmd.system_prompt)
 
+                # Layer 2 KV prefix freeze: timeout fallback on a warmed session keeps the
+                # frozen <core_memory> prefix identical to normal turns (0% KV invalidation),
+                # while command turns (/help) still omit core memory.
                 req_fallback = _FakeReq(func_tool=_make_v3_toolset(), prompt="timeout")
                 req_fallback.system_prompt = req_empty_mem.system_prompt
                 service.ensure_request_prefix_contracts_on_fallback(_FakeEvent("timeout"), req_fallback)
-                self.assertEqual(req_cmd.system_prompt, req_fallback.system_prompt)
+                self.assertEqual(req_empty_mem.system_prompt, req_fallback.system_prompt)
+                self.assertIn(CORE_MEMORY_PREFIX_HEADER, req_fallback.system_prompt)
 
                 # 2. When a real memory IS retrieved, Layer 4 emits slim <MemoryCompanion-Context>
                 #    WITHOUT duplicated <instruction>, <current_user_message>, or <core_memory>.
@@ -449,6 +453,8 @@ class HoistingLayer2KV7AndRepairGateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_after_del.system_prompt)
 
                 # 4. Store deletion and scoped/full clears also affect the next turn.
+                #    Reset the session window before re-warming Layer 2 so the earlier
+                #    empty-sentinel freeze promotes the newly seeded block into Layer 2.
                 saved2 = await service.save_core_memory_block(
                     {
                         "scope": "private",
@@ -463,6 +469,7 @@ class HoistingLayer2KV7AndRepairGateTests(unittest.IsolatedAsyncioTestCase):
                     }
                 )
                 self.assertTrue(saved2["ok"])
+                service.mark_window_reset("qq:FriendMessage:u1")
                 req_warm = _FakeReq(func_tool=_make_v3_toolset(), prompt="你好")
                 await service.handle_llm_request(_FakeEvent("你好"), req_warm)
                 self.assertIn("绝密偏好不可在擦除后残留", req_warm.system_prompt)
@@ -486,6 +493,7 @@ class HoistingLayer2KV7AndRepairGateTests(unittest.IsolatedAsyncioTestCase):
                     }
                 )
                 self.assertTrue(saved3["ok"])
+                service.mark_window_reset("qq:FriendMessage:u1")
                 req_warm2 = _FakeReq(func_tool=_make_v3_toolset(), prompt="你好")
                 await service.handle_llm_request(_FakeEvent("你好"), req_warm2)
                 self.assertIn("范围清理后不能残留在前缀缓存", req_warm2.system_prompt)
@@ -509,6 +517,7 @@ class HoistingLayer2KV7AndRepairGateTests(unittest.IsolatedAsyncioTestCase):
                     }
                 )
                 self.assertTrue(saved4["ok"])
+                service.mark_window_reset("qq:FriendMessage:u1")
                 req_warm3 = _FakeReq(func_tool=_make_v3_toolset(), prompt="你好")
                 await service.handle_llm_request(_FakeEvent("你好"), req_warm3)
                 self.assertIn("全量清库后不能残留在前缀缓存", req_warm3.system_prompt)

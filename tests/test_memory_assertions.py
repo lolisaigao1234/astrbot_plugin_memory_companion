@@ -208,16 +208,25 @@ class PersonalFactGateTests(unittest.TestCase):
         )
 
     def test_role_play_temporary_state_and_intent_are_refused(self) -> None:
-        cases = [
-            ("代号十七今晚要行动", "（角色扮演）我是刺客代号十七 今晚行动", "role_play"),
-            ("有点累", "今天有点累 明天就好了", "temporary_state"),
-            ("每天跑五公里", "我打算下周开始每天跑五公里", "intent"),
-        ]
-        for value, message, reason in cases:
+        # Hard structural RP prefix overrides even without epistemic_stance.
+        ok_rp, why_rp = claim_is_personal_fact(
+            "naliling", "代号十七今晚要行动", ["（角色扮演）我是刺客代号十七 今晚行动"]
+        )
+        self.assertFalse(ok_rp)
+        self.assertEqual("role_play", why_rp)
+
+        # Fleeting mood and hypothetical/future intent are refused via structured epistemic_stance.
+        for value, message, stance in (
+            ("有点累", "今天有点累 明天就好了", "fleeting_mood"),
+            ("每天跑五公里", "我打算下周开始每天跑五公里", "hypothetical"),
+            ("喜欢喝拿铁", "听说她喜欢喝拿铁", "third_party_report"),
+        ):
             with self.subTest(value=value):
-                ok, why = claim_is_personal_fact("naliling", value, [message])
+                ok, why = claim_is_personal_fact(
+                    "naliling", value, [message], epistemic_stance=stance
+                )
                 self.assertFalse(ok)
-                self.assertEqual(reason, why)
+                self.assertEqual(stance, why)
 
     def test_a_third_person_claim_about_someone_else_is_refused(self) -> None:
         ok, why = claim_is_personal_fact("naliling", "他去洗澡了")
@@ -232,7 +241,8 @@ class PersonalFactGateTests(unittest.TestCase):
     def test_a_situational_claim_never_becomes_stable_however_it_is_written(self) -> None:
         assertion = normalize_assertion({
             "subject": "naliling", "predicate": "habit", "value": "今天有点累",
-            "polarity": "positive", "durability": "stable", "refs": ["e1"],
+            "polarity": "positive", "durability": "situational",
+            "epistemic_stance": "fleeting_mood", "refs": ["e1"],
         })
         self.assertFalse(assertion_is_promotable(assertion, ["今天有点累 明天就好了"]))
 
@@ -293,10 +303,22 @@ class AssertionMergeTests(unittest.IsolatedAsyncioTestCase):
         old = await self.store.upsert_assertion(self._record("preferred_address", "住在上海"))
         new = await self.store.upsert_assertion(self._record("preferred_address", "现在住在北京"))
         previous = self.store._conn.execute(
-            "SELECT lifecycle, supersedes_id FROM memories WHERE id=?", (old["memory_id"],)
+            "SELECT lifecycle, validity_status, supersedes_id, valid_from, valid_to, metadata FROM memories WHERE id=?",
+            (old["memory_id"],),
         ).fetchone()
+        current = self.store._conn.execute(
+            "SELECT lifecycle, validity_status, supersedes_id, valid_from, valid_to FROM memories WHERE id=?",
+            (new["memory_id"],),
+        ).fetchone()
+        prev_meta = json.loads(previous["metadata"] or "{}")
         self.assertEqual("archived", previous["lifecycle"])
-        self.assertEqual(new["memory_id"], previous["supersedes_id"])
+        self.assertEqual("superseded", previous["validity_status"])
+        self.assertEqual("", previous["supersedes_id"])
+        self.assertEqual(new["memory_id"], prev_meta.get("superseded_by"))
+        self.assertTrue(previous["valid_to"])
+        self.assertEqual(old["memory_id"], current["supersedes_id"])
+        self.assertTrue(current["valid_from"])
+        self.assertEqual("", current["valid_to"])
         self.assertIn(old["memory_id"], new["superseded"])
 
     async def test_non_assertion_rows_are_rejected(self) -> None:
@@ -309,19 +331,27 @@ class AssertionMergeTests(unittest.IsolatedAsyncioTestCase):
 
 class AssertionInjectionTests(unittest.TestCase):
     def test_the_fact_answering_the_question_is_not_cut_off_by_earlier_ones(self) -> None:
-        """§M-03: the answer stored last used to lose to whatever was stored first."""
+        """§M-03: the answer stored last must rank first under _select_key_facts_for_query."""
+        self.assertFalse(hasattr(InjectionComposer, "_select_relevant_facts"))
+        composer = InjectionComposer()
         facts = [
             "小王的资料整理背景A",
             "小王的资料整理背景B",
             "小王的资料整理背景C",
             "蓝色文件夹放在第三个抽屉",
         ]
-        selected = InjectionComposer._select_relevant_facts(facts, query="蓝色文件夹放在哪")
-        self.assertEqual("蓝色文件夹放在第三个抽屉", selected[0])
+        selected = composer._select_key_facts_for_query(
+            facts, query_text="蓝色文件夹放在哪", max_chars=24
+        )
+        self.assertTrue(selected.startswith("蓝色文件夹放在第三个抽屉"))
 
     def test_without_a_question_the_original_order_is_kept(self) -> None:
+        composer = InjectionComposer()
         facts = ["第一条", "第二条", "第三条"]
-        self.assertEqual(facts, InjectionComposer._select_relevant_facts(facts, query=""))
+        self.assertEqual(
+            "；".join(facts),
+            composer._select_key_facts_for_query(facts, query_text="", max_chars=120),
+        )
 
 
 class LatencyBudgetTests(unittest.IsolatedAsyncioTestCase):

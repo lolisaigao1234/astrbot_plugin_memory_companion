@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,8 @@ from .core.bridge import MemoryCompanionBridge
 from .core.commands import MemoryCompanionCommandHandler
 from .core.companion_linkage import CompanionMemoryLinkage
 from .core.external_http_server import ExternalApiHttpServer
-from .core.models import json_dumps
+from .core.identity import maybe_await
+from .core.models import clean_text, json_dumps
 from .core.event_query import bind_event_tool_schema
 from .core.latency import (
     MAX_HOOK_MODEL_CALL_WAIT_SECONDS,
@@ -28,7 +30,7 @@ from .core.query_session import bind_query_tool_schema, bind_query_tool_v3_schem
 from .core.service import MemoryCompanionService
 
 PLUGIN_NAME = "astrbot_plugin_memory_companion"
-PLUGIN_VERSION = "2.6.15"
+PLUGIN_VERSION = "2.6.16"
 
 _ACTIVE_BRIDGE: MemoryCompanionBridge | None = None
 
@@ -39,6 +41,29 @@ def get_memory_companion_bridge() -> MemoryCompanionBridge | None:
 
 def get_active_bridge() -> MemoryCompanionBridge | None:
     return get_memory_companion_bridge()
+
+
+async def _is_cron_event(service: Any, event: Any) -> bool:
+    platform_getter = getattr(service, "_event_platform_name", None)
+    if callable(platform_getter):
+        try:
+            name = clean_text(await maybe_await(platform_getter(event)), 80).casefold()
+            if name:
+                return name == "cron"
+        except Exception:
+            pass
+    getter = getattr(event, "get_platform_name", None)
+    if callable(getter):
+        try:
+            name = clean_text(await maybe_await(getter()), 80).casefold()
+            if name:
+                return name == "cron"
+        except Exception:
+            pass
+    umo = clean_text(getattr(event, "unified_msg_origin", "") or "", 200)
+    if ":" in umo:
+        return clean_text(umo.split(":", 1)[0], 80).casefold() == "cron"
+    return False
 
 
 def _prepare_data_dir() -> Path:
@@ -128,6 +153,32 @@ class MemoryCompanionPlugin(Star):
         self.companion_linkage = CompanionMemoryLinkage(self)
 
         logger.info("[MemoryCompanion] 我会牢牢记住你 已启动，数据目录=%s", self.service.data_dir)
+
+    def set_pending_atlas_intent(
+        self,
+        payload: dict[str, Any] | None,
+        ttl_seconds: float = 120.0,
+    ) -> dict[str, Any]:
+        """供同进程生态插件登记一次性的 3D 记忆星图地点跳转接力意图。"""
+        bridge = getattr(self, "memory_companion", None)
+        if bridge is not None and hasattr(bridge, "set_pending_atlas_intent"):
+            return bridge.set_pending_atlas_intent(payload, ttl_seconds=ttl_seconds)
+        from .core.atlas_intent import get_pending_atlas_intent_store
+
+        return get_pending_atlas_intent_store(self.service).set_intent(
+            payload,
+            store=getattr(self.service, "store", None),
+            ttl_seconds=ttl_seconds,
+        )
+
+    def consume_pending_atlas_intent(self) -> dict[str, Any] | None:
+        """读取并一次性消费待执行的 3D 记忆星图跳转接力意图。"""
+        bridge = getattr(self, "memory_companion", None)
+        if bridge is not None and hasattr(bridge, "consume_pending_atlas_intent"):
+            return bridge.consume_pending_atlas_intent()
+        from .core.atlas_intent import get_pending_atlas_intent_store
+
+        return get_pending_atlas_intent_store(self.service).consume_intent()
 
     def _reconstruction_disabled(self) -> bool:
         """重建类工具（sources/events/navigate/discover）是否被配置关掉。"""
@@ -288,7 +339,8 @@ class MemoryCompanionPlugin(Star):
         if isinstance(raw.get("performance"), dict):
             nested = config.float("memory_injection.hook_request_budget_seconds", 0.0)
             legacy = config.float("hook_request_budget_seconds", 0.0)
-            if nested <= 0 and legacy > 0:
+            nested_unset = (not math.isfinite(nested)) or nested <= 0
+            if nested_unset and math.isfinite(legacy) and legacy > 0:
                 return legacy
             from .core.performance_tuning import resolve_performance_plan
 
@@ -298,7 +350,7 @@ class MemoryCompanionPlugin(Star):
             "hook_request_budget_seconds",
         ):
             budget = config.float(key, 0.0)
-            if budget > 0:
+            if math.isfinite(budget) and budget > 0:
                 return budget
         return 0.0
 
@@ -306,13 +358,12 @@ class MemoryCompanionPlugin(Star):
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest):
         """LLM 请求前钩子：注入记忆上下文，支持可配置的熔断预算。
 
-        预算只覆盖插件自身工作（默认 2 秒，上限 8 秒），不含记忆 Provider 的
-        模型调用等待。
+        预算只覆盖插件自身工作（默认跟随性能档位 2/3/3/5 秒，未启用性能档位时兜底 3 秒，
+        上限 8 秒），不含记忆 Provider 的模型调用等待。
         """
         if getattr(self, "_terminated", False) or getattr(self, "_init_failed", False):
             return
-        platform_getter = getattr(self.service, "_event_platform_name", None)
-        if callable(platform_getter) and await platform_getter(event) == "cron":
+        if await _is_cron_event(getattr(self, "service", None), event):
             return
         budget = bounded_memory_hook_budget_seconds(self._hook_request_budget_seconds())
         stage = "database_init"
@@ -378,6 +429,8 @@ class MemoryCompanionPlugin(Star):
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=1000)
     async def on_group_message(self, event: AstrMessageEvent):
         """群聊消息采集入口，转发给共用链路（A1）。"""
+        if callable(getattr(event, "is_stopped", None)) and event.is_stopped() is True:
+            return
         await self._observe_message_event(event)
 
     @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE, priority=1000)
@@ -389,6 +442,8 @@ class MemoryCompanionPlugin(Star):
         共用 _observe_message_event()，采集门槛（开关、指令、scope 特性位、去重）仍由
         service 侧统一判定，不在钩子里重复实现。
         """
+        if callable(getattr(event, "is_stopped", None)) and event.is_stopped() is True:
+            return
         await self._observe_message_event(event)
 
     async def _observe_message_event(self, event: AstrMessageEvent):
@@ -400,6 +455,10 @@ class MemoryCompanionPlugin(Star):
         """
         if getattr(self, "_terminated", False) or getattr(self, "_init_failed", False):
             return
+        if callable(getattr(event, "is_stopped", None)) and event.is_stopped() is True:
+            return
+        if await _is_cron_event(getattr(self, "service", None), event):
+            return
         if not await self.service.initialize_database():
             return
         await self.service.handle_group_message(event)
@@ -407,6 +466,10 @@ class MemoryCompanionPlugin(Star):
     @filter.on_llm_response()
     async def on_llm_response(self, event: AstrMessageEvent, resp: LLMResponse):
         if getattr(self, "_terminated", False) or getattr(self, "_init_failed", False):
+            return
+        if callable(getattr(event, "is_stopped", None)) and event.is_stopped() is True:
+            return
+        if await _is_cron_event(getattr(self, "service", None), event):
             return
         if not await self.service.initialize_database():
             return
@@ -443,6 +506,46 @@ class MemoryCompanionPlugin(Star):
             bot_id=bot_id,
             scope=scope,
             reason=reason,
+        )
+
+    async def withdraw_message(
+        self,
+        session_id: str,
+        message_id: Any,
+        *,
+        reason: str = "message_withdrawn",
+        bot_id: str = "",
+        scope: str = "",
+    ) -> dict[str, Any]:
+        """Mark matching recent timeline event(s) withdrawn and exclude them from summary batches."""
+        if getattr(self, "_terminated", False) or getattr(self, "_init_failed", False):
+            return {
+                "ok": False,
+                "withdrawn": False,
+                "withdrawn_count": 0,
+                "withdrawn_ids": [],
+                "already_withdrawn": False,
+                "detached_batch_ids": [],
+                "closed_batch_ids": [],
+                "reason": "plugin_unavailable",
+            }
+        if not await self.service.initialize_database():
+            return {
+                "ok": False,
+                "withdrawn": False,
+                "withdrawn_count": 0,
+                "withdrawn_ids": [],
+                "already_withdrawn": False,
+                "detached_batch_ids": [],
+                "closed_batch_ids": [],
+                "reason": "database_unavailable",
+            }
+        return await self.service.withdraw_message(
+            session_id,
+            message_id,
+            reason=reason,
+            bot_id=bot_id,
+            scope=scope,
         )
 
     @filter.llm_tool(name="memory_companion_recall")
@@ -747,6 +850,7 @@ class MemoryCompanionPlugin(Star):
         address: str = "",
         note: str = "",
         rationale: str = "",
+        user_explicitly_requested: bool = False,
     ) -> str:
         """查看或调整心里对当前发言者的分量（不向用户播报数字；仅在用户纠偏关系或确需查位置时调用）。
 
@@ -757,6 +861,7 @@ class MemoryCompanionPlugin(Star):
             address(string): 期望称呼，可选。
             note(string): 补充备注，可选。
             rationale(string): 变更理由（日志用），可选。
+            user_explicitly_requested(boolean): 仅当用户本条消息明确亲口要求调整或重置关系分量时设为 true，严禁模型自行猜测或静默调权。
         """
         blocked = self._tool_gate() if callable(getattr(self, "_tool_gate", None)) else None
         if blocked is not None:
@@ -774,6 +879,7 @@ class MemoryCompanionPlugin(Star):
                 address=str(address or ""),
                 note=str(note or ""),
                 rationale=str(rationale or ""),
+                user_request_confirmed=True if bool(user_explicitly_requested) else None,
             )
         except Exception as exc:
             logger.warning("[MemoryCompanion] 分量工具调用失败: %s", exc, exc_info=True)
@@ -1013,7 +1119,9 @@ class MemoryCompanionPlugin(Star):
     async def cmd_mcomp_import_livingmemory(
         self, event: AstrMessageEvent, mode: str = "preview", path: str = ""
     ) -> AsyncGenerator[MessageEventResult, None]:
-        yield event.plain_result(await self.commands.import_livingmemory(mode, path))
+        yield event.plain_result(
+            await self.commands.import_livingmemory(mode, path, event=event)
+        )
 
     @permission_type(PermissionType.MEMBER)
     @mcomp.command("help", priority=10)

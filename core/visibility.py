@@ -7,6 +7,16 @@ from typing import Any
 
 from .identity import canonical_user_id, identity_merge_enabled, session_target_id
 from .models import MemoryRecord, SessionContext, normalize_explicit_person_binding
+from .scope_envelope import (
+    ScopeDecision as ScopeDecision,
+    ScopeEnvelope as ScopeEnvelope,
+    can_dedup_merge as can_dedup_merge,
+    can_project_to_scope as can_project_to_scope,
+    can_traverse_graph_edge as can_traverse_graph_edge,
+    extract_explicit_owner_bot_id,
+    extract_specific_bot_ids,
+    normalize_platform_family as normalize_platform_family,
+)
 
 
 def _clean_id(value: str | None) -> str:
@@ -16,39 +26,38 @@ def _clean_id(value: str | None) -> str:
 def _specific_bot_ids(memory: MemoryRecord) -> set[str]:
     """Bot instances this row is explicitly attributed to.
 
-    An empty result means the row is *unattributed*: legacy imports often carry
-    no bot column at all, so the row cannot be pinned to another bot either. A
-    ``self`` placeholder, or an owner id that merely repeats the platform name,
-    is not an attribution.
+    Delegates to ``core.scope_envelope.extract_specific_bot_ids`` so bot
+    attribution semantics stay identical across visibility and scope guards.
     """
-    metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
-    owner_bot_id = _clean_id(metadata.get("owner_bot_id"))
-    platform_id = _clean_id(memory.platform)
-    if owner_bot_id and platform_id and owner_bot_id.casefold() == platform_id.casefold():
-        owner_bot_id = ""
-    bot_entity_ids = {
-        _clean_id(entity.id)
-        for entity in (memory.subject, memory.object)
-        if getattr(entity, "kind", "") == "bot" and _clean_id(getattr(entity, "id", ""))
-    }
-    specific_bot_ids = {bot_id for bot_id in bot_entity_ids if bot_id != "self"}
-    if owner_bot_id and owner_bot_id != "self":
-        specific_bot_ids.add(owner_bot_id)
-    return specific_bot_ids
+    return set(extract_specific_bot_ids(memory))
+
+
+_QQ_PLATFORM_FAMILY_ALIASES: tuple[str, ...] = (
+    "qq", "qqbot", "aiocqhttp", "onebot", "onebot_qq", "napcat", "go-cqhttp",
+)
+_EMPTY_PLATFORM_ALIASES: tuple[str, ...] = ("", "unknown", "default")
 
 
 def _platform_family(value: str | None) -> str:
     """Normalize adapter/product names without merging unrelated platforms."""
-    platform = _clean_id(value).casefold()
-    if platform in {"", "unknown", "default"}:
-        return ""
-    # ``onebot_qq`` is the same QQ transport under its OneBot v11 name; a
-    # renamed adapter must not read as a different platform.
-    if platform in {
-        "qq", "qqbot", "aiocqhttp", "onebot", "onebot_qq", "napcat", "go-cqhttp",
-    }:
-        return "qq"
-    return platform
+    return normalize_platform_family(value)
+
+
+def _platform_family_sql_values(value: str | None) -> tuple[str, ...]:
+    """Return concrete SQL ``platform`` values matching ``value`` or its family/wildcard."""
+    raw = _clean_id(value)
+    family = _platform_family(raw)
+    candidates: list[str] = list(_EMPTY_PLATFORM_ALIASES)
+    if raw:
+        candidates.append(raw)
+        lowered = raw.casefold()
+        if lowered != raw:
+            candidates.append(lowered)
+    if family == "qq":
+        candidates.extend(_QQ_PLATFORM_FAMILY_ALIASES)
+    elif family:
+        candidates.append(family)
+    return tuple(dict.fromkeys(candidates))
 
 
 def visibility_prefilter_sql(
@@ -131,6 +140,10 @@ class VisibilityPolicy:
                 return False, "strict_session_mismatch"
         if self.admin_read_all:
             return True, "admin_search"
+        record_env = ScopeEnvelope.from_record(memory)
+        ctx_env = ScopeEnvelope.from_context(ctx)
+        if record_env.has_attribution_conflict or ctx_env.has_attribution_conflict:
+            return False, "attribution_conflict"
         if not self.platform_identity_allows(memory, ctx):
             return False, "other_platform"
         if self.is_legacy_together_memory(memory):
@@ -139,19 +152,35 @@ class VisibilityPolicy:
             if memory.visibility == "bot_self" and not self.allow_self_timeline_everywhere:
                 return False, "bot_self"
             return True, "legacy_together_private_session"
+        # Enforce persona boundary before explicit_person_link_matches and all visibility branches.
+        if record_env.persona_id:
+            if not ctx_env.persona_id:
+                return False, "persona_context_missing"
+            if record_env.persona_id != ctx_env.persona_id:
+                return False, "persona_mismatch"
+        if memory.visibility == "private_pair":
+            if (
+                record_env.owner_bot_id
+                and ctx_env.owner_bot_id
+                and record_env.persona_id == ctx_env.persona_id
+                and self.explicit_person_link_matches(memory, ctx)
+            ):
+                return True, "explicit_linked_person"
+        # Bot ownership is a unified hard precondition for all visibilities (including shareable).
+        owner_ok, owner_reason = self._bot_owner_visible(memory, ctx)
+        if not owner_ok and not (
+            memory.visibility == "shareable"
+            and owner_reason == "owner_bot_context_missing"
+            and not extract_explicit_owner_bot_id(memory)
+        ):
+            return False, owner_reason
         if memory.visibility == "bot_self":
-            owner_ok, owner_reason = self._bot_owner_visible(memory, ctx)
-            if not owner_ok:
-                return False, owner_reason
-            return (self.allow_self_timeline_everywhere, "bot_self")
+            if not self.allow_self_timeline_everywhere:
+                return False, "bot_self"
+            return self._bot_self_privacy_visible(memory, ctx)
         if memory.visibility == "shareable":
             return True, "shareable"
         if memory.visibility == "private_pair":
-            if self.explicit_person_link_matches(memory, ctx):
-                return True, "explicit_linked_person"
-            owner_ok, owner_reason = self._bot_owner_visible(memory, ctx)
-            if not owner_ok:
-                return False, owner_reason
             memory_person_id, _memory_assurance = normalize_explicit_person_binding(
                 memory.subject_person_id,
                 memory.identity_assurance,
@@ -180,29 +209,132 @@ class VisibilityPolicy:
             return False, "other_private_pair"
         if memory.visibility == "group_public":
             if ctx.scope == "group" and memory.group_id and memory.group_id == ctx.group_id:
-                owner_ok, owner_reason = self._bot_owner_visible(memory, ctx)
-                if not owner_ok:
-                    return False, owner_reason
                 return True, "same_group"
             if ctx.scope == "group" and _clean_id(ctx.user_id):
                 # 一个人的记忆跟着人走：记忆主体就是当前发言人时，跨群也可见。
                 ids = {_clean_id(memory.subject.id), _clean_id(memory.object.id)}
                 if _clean_id(ctx.user_id) in ids:
-                    owner_ok, owner_reason = self._bot_owner_visible(memory, ctx)
-                    if not owner_ok:
-                        return False, owner_reason
                     return True, "same_person_other_group"
             if ctx.scope == "private" and self.allow_group_public_in_private:
-                owner_ok, owner_reason = self._bot_owner_visible(memory, ctx)
-                if not owner_ok:
-                    return False, owner_reason
                 return True, "group_public_allowed_in_private"
             return False, "other_group_public"
         return False, f"unknown_visibility:{memory.visibility}"
 
+    _BOT_SELF_PLACEHOLDER_IDS = frozenset(
+        {"", "self", "bot", "bot_self", "unknown", "role", "none", "null"}
+    )
+    _BOT_SELF_GLOBAL_PRIVATE_SESSIONS = frozenset(
+        {"private_companion:daily_outfit"}
+    )
+
+    @classmethod
+    def _clean_real_user_id(cls, value: Any) -> str:
+        cleaned = _clean_id(value if isinstance(value, str) else str(value or ""))
+        if cleaned.casefold() in cls._BOT_SELF_PLACEHOLDER_IDS:
+            return ""
+        return cleaned
+
+    def _bot_self_privacy_visible(self, memory: MemoryRecord, ctx: SessionContext) -> tuple[bool, str]:
+        """Defense-in-depth for ``visibility == 'bot_self'`` records.
+
+        Private-scoped, private-sensitivity, or user-targeted ``bot_self`` rows
+        must never bypass isolation via ``allow_self_timeline_everywhere`` into
+        group chats or another user's private conversation.
+        """
+        mem_scope = _clean_id(memory.scope).casefold()
+        mem_sensitivity = _clean_id(getattr(memory, "sensitivity", "")).casefold()
+        obj_user_id = (
+            self._clean_real_user_id(getattr(memory.object, "id", ""))
+            if _clean_id(getattr(memory.object, "kind", "")).casefold() == "user"
+            else ""
+        )
+        subj_user_id = (
+            self._clean_real_user_id(getattr(memory.subject, "id", ""))
+            if _clean_id(getattr(memory.subject, "kind", "")).casefold() == "user"
+            else ""
+        )
+        meta = memory.metadata if isinstance(memory.metadata, dict) else {}
+        meta_user_id = self._clean_real_user_id(
+            meta.get("user_id") or meta.get("participant_user_id")
+        )
+        session_user_id = self._clean_real_user_id(
+            session_target_id(memory.session_id, "private")
+        )
+        bound_user_ids = {
+            uid for uid in (obj_user_id, subj_user_id, meta_user_id, session_user_id) if uid
+        }
+        is_private_record = (
+            mem_scope == "private"
+            or mem_sensitivity in {"private", "restricted"}
+            or bool(obj_user_id)
+            or bool(subj_user_id)
+            or bool(bound_user_ids)
+        )
+        if not is_private_record:
+            return True, "bot_self"
+
+        ctx_scope = _clean_id(ctx.scope).casefold()
+        if ctx_scope == "group":
+            if (
+                mem_scope == "group"
+                and not bound_user_ids
+                and mem_sensitivity != "restricted"
+                and _clean_id(memory.group_id)
+                and _clean_id(memory.group_id) == _clean_id(ctx.group_id)
+            ):
+                return True, "bot_self"
+            return False, "bot_self_private_not_allowed_in_group"
+
+        if ctx_scope != "private":
+            return False, "bot_self_private_not_current_private"
+
+        memory_person_id, _ = normalize_explicit_person_binding(
+            memory.subject_person_id,
+            memory.identity_assurance,
+        )
+        context_person_id, _ = normalize_explicit_person_binding(
+            ctx.subject_person_id,
+            ctx.identity_assurance,
+        )
+        if memory_person_id and context_person_id and memory_person_id != context_person_id:
+            return False, "other_person"
+
+        ctx_user_id = self._clean_real_user_id(ctx.user_id)
+        if bound_user_ids:
+            if ctx_user_id and ctx_user_id in bound_user_ids:
+                return True, "bot_self"
+            if not ctx_user_id and memory.session_id and memory.session_id == ctx.session_id:
+                return True, "bot_self"
+            return False, "bot_self_other_private_pair"
+
+        if mem_scope == "private":
+            if memory.session_id and memory.session_id == ctx.session_id:
+                return True, "bot_self"
+            return False, "bot_self_other_private_session"
+
+        if mem_sensitivity in {"private", "restricted"}:
+            if memory.session_id and memory.session_id == ctx.session_id:
+                return True, "bot_self"
+            if (
+                mem_sensitivity == "private"
+                and _clean_id(memory.session_id) in self._BOT_SELF_GLOBAL_PRIVATE_SESSIONS
+            ):
+                return True, "bot_self"
+            return False, "bot_self_private_sensitivity_blocked"
+
+        return True, "bot_self"
+
     @staticmethod
     def explicit_person_link_matches(memory: MemoryRecord, ctx: SessionContext) -> bool:
         if memory.visibility != "private_pair" or memory.scope != "private" or ctx.scope != "private":
+            return False
+        record_env = ScopeEnvelope.from_record(memory)
+        ctx_env = ScopeEnvelope.from_context(ctx)
+        if record_env.has_attribution_conflict or ctx_env.has_attribution_conflict:
+            return False
+        if not record_env.owner_bot_id or not ctx_env.owner_bot_id:
+            return False
+        if record_env.persona_id != ctx_env.persona_id:
             return False
         memory_person_id, memory_assurance = normalize_explicit_person_binding(
             memory.subject_person_id,
@@ -346,19 +478,41 @@ class VisibilityPolicy:
             and canonical_user_id(memory_target) == reader == canonical_user_id(current_target)
         )
 
+    @staticmethod
+    def envelope_for_context(
+        ctx: SessionContext,
+        *,
+        visibility_ceiling: str | None = None,
+    ) -> ScopeEnvelope:
+        """Build a canonical ScopeEnvelope from a ``SessionContext``."""
+        return ScopeEnvelope.from_context(ctx, visibility_ceiling=visibility_ceiling)
+
+    @staticmethod
+    def envelope_for_record(
+        memory: MemoryRecord,
+        *,
+        visibility_ceiling: str | None = None,
+    ) -> ScopeEnvelope:
+        """Build a canonical ScopeEnvelope from a ``MemoryRecord``."""
+        return ScopeEnvelope.from_record(memory, visibility_ceiling=visibility_ceiling)
+
     def _bot_owner_visible(self, memory: MemoryRecord, ctx: SessionContext) -> tuple[bool, str]:
-        """Keep bot-perspective group memories tied to the bot that produced them."""
+        """Keep bot-owned memories strictly isolated to their owning bot across all visibilities."""
+        record_env = ScopeEnvelope.from_record(memory)
+        ctx_env = ScopeEnvelope.from_context(ctx)
+        if record_env.has_attribution_conflict or ctx_env.has_attribution_conflict:
+            return False, "attribution_conflict"
         specific_bot_ids = _specific_bot_ids(memory)
-        if not specific_bot_ids:
-            if self._is_legacy_group_conversation_summary(memory) and _clean_id(ctx.bot_id):
-                return False, "ambiguous_bot_owner"
-            return True, "no_specific_bot_owner"
-        current_bot_id = _clean_id(ctx.bot_id)
-        if not current_bot_id:
-            return False, "owner_bot_context_missing"
-        if current_bot_id in specific_bot_ids:
-            return True, "same_bot_owner"
-        return False, "other_bot_owner"
+        if len(specific_bot_ids) > 1:
+            return False, "attribution_conflict"
+        allow_unattributed = not (
+            self._is_legacy_group_conversation_summary(memory) and bool(_clean_id(ctx.bot_id))
+        )
+        return ctx_env.bot_owner_allows(
+            specific_bot_ids,
+            row_platform=memory.platform,
+            allow_unattributed=allow_unattributed,
+        )
 
     @staticmethod
     def _is_legacy_group_conversation_summary(memory: MemoryRecord) -> bool:
@@ -525,61 +679,57 @@ def can_remember_in_scope(
     )
 
 
-_WEIGHT_RELATION_TOPIC = re.compile(
-    r"关系|分量|好感|印象|称呼|亲密度|权重|weight|relationship", re.IGNORECASE
-)
-_WEIGHT_ADJUST_ACTION = re.compile(
-    r"改|调|设|重置|纠正|降|低|别|不要|不用|没那么|没到|不是|只是|普通|忘|不重要|"
-    r"lower|reset|set|adjust|stop|forget|treat me",
-    re.IGNORECASE,
-)
-_DIRECT_WEIGHT_CORRECTION_PHRASES = (
-    "没那么熟",
-    "不熟",
-    "别叫这么亲",
-    "别叫得这么亲",
-    "别这么亲",
-    "不要这么亲",
-    "只是朋友",
-    "只是普通朋友",
-    "普通朋友",
-    "把我当",
-    "别把我当",
-    "忘了我",
-    "不用记得我",
-    "不重要",
-    "别对我这么",
-    "没到那个份上",
-    "关系降",
-    "分量调低",
-    "好感度调低",
-    "not that close",
-    "just friends",
-    "lower my weight",
-    "reset my weight",
-    "treat me as",
-    "forget me",
-    "stop calling me",
-    "don't call me",
-    "do not call me",
-)
+_WEIGHT_ADJUSTMENT_ACTIONS = frozenset({"boost", "demote", "forget", "none"})
 
 
-def message_requests_weight_change(text: str) -> bool:
-    """Whether the current user utterance is an explicit relationship correction.
+def parse_structured_weight_adjustment(value: Any) -> dict[str, str] | None:
+    """Parse an optional LLM-produced ``weight_adjustment`` object.
 
-    H6 的根因是模型可以凭自己的判断调 tool；判定只认「用户这话本身在说关系
-    要收一收」，不认模型传上来的 rationale。 文案里既认中文口语，也认英文。
+    Returns ``None`` when no valid structured verdict was supplied so callers
+    can distinguish an authoritative LLM ``{"action": "none"}`` verdict from
+    an absent verdict.
     """
-    normalized = str(text or "").strip().casefold()
-    if not normalized:
+    if value is None:
+        return None
+    if isinstance(value, Mapping):
+        raw_action = value.get("action")
+        raw_target = value.get("target")
+        raw_reason = value.get("reason")
+    else:
+        raw_action = getattr(value, "action", None)
+        raw_target = getattr(value, "target", None)
+        raw_reason = getattr(value, "reason", None)
+    if not isinstance(raw_action, str):
+        return None
+    action = raw_action.strip().casefold()
+    if action not in _WEIGHT_ADJUSTMENT_ACTIONS:
+        return None
+    return {
+        "action": action,
+        "target": str(raw_target or "").strip()[:120] if action != "none" else "",
+        "reason": str(raw_reason or "").strip()[:160] if action != "none" else "",
+    }
+
+
+def message_requests_weight_change(
+    text: str = "",
+    *,
+    weight_adjustment: Any = None,
+    rules_only: bool = False,
+) -> bool:
+    """Schema-first check for an explicit relationship-weight adjustment request.
+
+    Requires an authoritative structured ``weight_adjustment`` verdict
+    (``boost`` / ``demote`` / ``forget``) produced by the summarizer LLM or
+    explicit caller confirmation; never guesses from Chinese phrase tables.
+    """
+    _ = text
+    if rules_only:
         return False
-    if any(phrase in normalized for phrase in _DIRECT_WEIGHT_CORRECTION_PHRASES):
-        return True
-    return bool(
-        _WEIGHT_RELATION_TOPIC.search(normalized)
-        and _WEIGHT_ADJUST_ACTION.search(normalized)
-    )
+    structured = parse_structured_weight_adjustment(weight_adjustment)
+    if structured is None:
+        return False
+    return structured["action"] in {"boost", "demote", "forget"}
 
 
 def can_change_person_weight(
@@ -590,16 +740,19 @@ def can_change_person_weight(
     target_weight: int | float | None = None,
     current_weight: int | float | None = None,
     user_request_confirmed: bool | None = None,
+    weight_adjustment: Any = None,
+    rules_only: bool = False,
 ) -> ScopeWriteDecision:
     """H6: decide whether this tool call may change the speaker's weight.
 
     Rules:
       * reads are always allowed when the feature is enabled;
-      * every mutation needs explicit evidence from the user (the current
-        message, or a caller-verified user_request_confirmed), so the model
-        cannot rewrite the weight on its own;
-      * in groups, weight may never be raised or reset; only a lowering that
-        the user explicitly asked for is accepted.
+      * every mutation requires explicit structured evidence
+        (``user_request_confirmed=True`` or an authoritative LLM
+        ``weight_adjustment`` matching the requested direction), so the model
+        cannot silently rewrite person weight on its own;
+      * in groups, weight may never be raised or reset; only a lowering backed
+        by explicit evidence is accepted.
     """
     if not _config_bool(config, "persona_memory.weight_enabled", True):
         return ScopeWriteDecision(False, "person_weight_disabled", "分量功能没开，先不动。")
@@ -613,9 +766,34 @@ def can_change_person_weight(
     if normalized not in {"set", "reset", "correct", "改", "纠正", "重置"}:
         return ScopeWriteDecision(False, "unknown_action", "不认识的分量动作，拒绝。")
 
+    structured_wa = (
+        None if rules_only else parse_structured_weight_adjustment(weight_adjustment)
+    )
     requested = user_request_confirmed
     if requested is None:
-        requested = message_requests_weight_change(getattr(ctx, "message_text", ""))
+        if structured_wa is not None:
+            wa_action = structured_wa["action"]
+            if wa_action == "none":
+                requested = False
+            elif normalized in {"reset", "重置"}:
+                requested = wa_action in {"demote", "forget"}
+            elif target_weight is not None and current_weight is not None:
+                try:
+                    t_num = int(round(float(target_weight)))
+                    c_num = int(round(float(current_weight)))
+                except (TypeError, ValueError):
+                    requested = wa_action in {"boost", "demote", "forget"}
+                else:
+                    if t_num > c_num:
+                        requested = wa_action == "boost"
+                    elif t_num < c_num:
+                        requested = wa_action in {"demote", "forget"}
+                    else:
+                        requested = wa_action in {"boost", "demote", "forget"}
+            else:
+                requested = wa_action in {"boost", "demote", "forget"}
+        else:
+            requested = False
     in_group = _clean_id(getattr(ctx, "scope", "")).casefold() == "group"
 
     if normalized in {"reset", "重置"}:

@@ -843,18 +843,45 @@
     checkerLoading: false,
   };
 
+  const windowSearchIndexCache = typeof WeakMap === "function" ? new WeakMap() : null;
+  let lastWindowSearchCacheSig = "";
+  let lastWindowSearchCacheIdx = null;
+
+  function setMode(mode) {
+    uiState.mode = mode === "matrix" ? "matrix" : "window";
+    return uiState.mode;
+  }
+
+  function getOrPrepareWindowIndex(windows, engine) {
+    if (!Array.isArray(windows) || !windows.length) return null;
+    if (windowSearchIndexCache && windowSearchIndexCache.has(windows)) {
+      return windowSearchIndexCache.get(windows);
+    }
+    const firstId = windows[0] ? compact(windows[0].id) : "";
+    const lastId = windows[windows.length - 1] ? compact(windows[windows.length - 1].id) : "";
+    const sig = windows.length + "|" + firstId + "|" + lastId;
+    if (sig === lastWindowSearchCacheSig && lastWindowSearchCacheIdx) {
+      return lastWindowSearchCacheIdx;
+    }
+    const idx = engine.prepare(windows, {
+      getTitle: (w) => windowDisplayName(w),
+      getDesc: (w) => windowCategoryMeta(w).label + " " + compact(w.target_name),
+      getKey: (w) => compact(w.id),
+    });
+    if (windowSearchIndexCache) windowSearchIndexCache.set(windows, idx);
+    lastWindowSearchCacheSig = sig;
+    lastWindowSearchCacheIdx = idx;
+    return idx;
+  }
+
   function filterWindowsByQuery(windows, query) {
     const q = compact(query).toLowerCase();
     if (!q) return windows;
     const engine = typeof window !== "undefined" ? window.MemorySearchEngine : null;
     if (engine && typeof engine.prepare === "function" && typeof engine.search === "function") {
       try {
-        const idx = engine.prepare(windows, {
-          getTitle: (w) => windowDisplayName(w),
-          getDesc: (w) => windowCategoryMeta(w).label + " " + compact(w.target_name),
-          getKey: (w) => compact(w.id),
-        });
-        const hits = engine.search(idx, q, { limit: windows.length });
+        const idx = getOrPrepareWindowIndex(windows, engine);
+        const hits = idx ? engine.search(idx, q, { limit: windows.length }) : [];
         if (hits && hits.length) {
           return hits.map((h) => h.item);
         }
@@ -1234,13 +1261,10 @@
     );
   }
 
-  function renderWindowView(model, host) {
-    const { data, part, effMap, ruleMap, policyMap, selected } = model;
-    const scopeControl = data.scope_control || {};
-    const diag = data.diagnostics || {};
+  function renderPickerListMarkup(model, host) {
+    const { part, policyMap, selected } = model;
     const fmtInt = host.fmtInt;
     const badgeFn = host.badge;
-    const cardFn = host.card;
     const emptyFn = host.emptyState;
 
     // Filter real windows for left picker
@@ -1329,6 +1353,19 @@
         "</details>";
     }
 
+    return pickerItems + systemFold;
+  }
+
+  function renderWindowView(model, host) {
+    const { data, part, effMap, ruleMap, policyMap, selected } = model;
+    const scopeControl = data.scope_control || {};
+    const diag = data.diagnostics || {};
+    const fmtInt = host.fmtInt;
+    const badgeFn = host.badge;
+    const cardFn = host.card;
+    const emptyFn = host.emptyState;
+    const selKey = selected ? winKey(selected.scope, selected.id) : "";
+
     const leftPicker = cardFn(
       "选择聊天窗口",
       "默认优先展示真实日常聊天，系统与临时会话已自动收纳",
@@ -1340,7 +1377,7 @@
           '<button class="pill' + (uiState.scopeFilter === "private" ? " is-active" : "") + '" type="button" data-acl-scope="private">私聊 (' + part.realPrivates.length + ")</button>" +
           '<button class="pill' + (uiState.scopeFilter === "ruled" ? " is-active" : "") + '" type="button" data-acl-scope="ruled">有规则</button>' +
         "</div>" +
-        '<div class="acl-picker-list">' + pickerItems + systemFold + "</div>",
+        '<div class="acl-picker-list" id="aclPickerListWrap">' + renderPickerListMarkup(model, host) + "</div>",
       "",
       "acl-picker-card"
     );
@@ -1676,9 +1713,8 @@
     );
   }
 
-  function renderMatrixView(model, host) {
+  function buildMatrixTableAndPager(model, host) {
     const { part, effMap, ruleMap, selected } = model;
-    const cardFn = host.card;
     const emptyFn = host.emptyState;
     const selKey = selected ? winKey(selected.scope, selected.id) : "";
 
@@ -1774,6 +1810,14 @@
           "</div>"
         : '<span style="font-size:11.5px;color:var(--text-3);margin-left:auto">展示全部 ' + shown.length + " 个匹配窗口</span>";
 
+    return { matrixHtml, pager };
+  }
+
+  function renderMatrixView(model, host) {
+    const { part } = model;
+    const cardFn = host.card;
+    const { matrixHtml, pager } = buildMatrixTableAndPager(model, host);
+
     const legend =
       '<div class="acl-legend">' +
         '<span class="acl-legend-item"><span class="acl-legend-sample" style="background:var(--acl-allow-bg);border:1px solid var(--acl-allow-border)">' + renderGlyph("explicit_allow") + "</span>显式允许</span>" +
@@ -1794,9 +1838,9 @@
           '<button class="pill' + (uiState.matrixOnlyRuled ? " is-active" : "") + '" type="button" data-mx-filter="ruled">仅看有规则</button>' +
         "</div>" +
         '<input id="aclMxSearch" class="acl-search-input" type="search" placeholder="筛选矩阵窗口名或 ID" value="' + escHtml(uiState.matrixQuery) + '" />' +
-        pager +
+        '<div id="aclMxPagerWrap" style="margin-left:auto;display:flex;align-items:center">' + pager + "</div>" +
       "</div>" +
-      matrixHtml +
+      '<div id="aclMxContentWrap">' + matrixHtml + "</div>" +
       legend
     );
 
@@ -1928,6 +1972,52 @@
   /* ------------------------------------------------------------
      交互层：弹窗预览（Dry-Run）、锚定 Popover、零闪烁局部刷新
      ------------------------------------------------------------ */
+  const activeModalClosers = new Set();
+
+  function aclImeNowMs() {
+    return typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now();
+  }
+  function createAclImeState() {
+    const eng = root && root.MemorySearchEngine;
+    if (eng && typeof eng.createImeState === "function") return eng.createImeState();
+    return { composing: false, lastCompositionEndAt: 0 };
+  }
+  function markAclImeStart(st) {
+    const eng = root && root.MemorySearchEngine;
+    if (eng && typeof eng.markImeCompositionStart === "function") return eng.markImeCompositionStart(st);
+    if (st && typeof st === "object") st.composing = true;
+  }
+  function markAclImeEnd(st) {
+    const eng = root && root.MemorySearchEngine;
+    if (eng && typeof eng.markImeCompositionEnd === "function") return eng.markImeCompositionEnd(st);
+    if (st && typeof st === "object") {
+      st.composing = false;
+      st.lastCompositionEndAt = aclImeNowMs();
+    }
+  }
+  function isAclImeComposing(ev, st) {
+    const eng = root && root.MemorySearchEngine;
+    if (eng && typeof eng.isImeComposing === "function") return eng.isImeComposing(ev, st);
+    if (ev && (ev.isComposing || ev.keyCode === 229 || ev.key === "Process")) return true;
+    if (!st) return false;
+    if (typeof st === "boolean") return st;
+    if (st.composing) return true;
+    if (st.lastCompositionEndAt > 0) {
+      const key = String((ev && ev.key) || "");
+      if (key === "Enter" || key === "Escape") {
+        if (aclImeNowMs() - st.lastCompositionEndAt <= 80) {
+          return true;
+        }
+        st.lastCompositionEndAt = 0;
+      } else if (key) {
+        st.lastCompositionEndAt = 0;
+      }
+    }
+    return false;
+  }
+
   function openModal(title, bodyHtml, footerHtml, onMount) {
     closeActiveModals();
     const overlay = document.createElement("div");
@@ -1940,16 +2030,33 @@
         '<div class="acl-modal-body">' + bodyHtml + "</div>" +
         '<div class="acl-modal-foot">' + footerHtml + "</div>" +
       "</div>";
+    const modalImeState = createAclImeState();
+    const onCompStart = () => markAclImeStart(modalImeState);
+    const onCompEnd = () => markAclImeEnd(modalImeState);
+    let closed = false;
     const close = () => {
+      if (closed) return;
+      closed = true;
+      activeModalClosers.delete(close);
       if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
       document.removeEventListener("keydown", onEsc);
+      document.removeEventListener("compositionstart", onCompStart, true);
+      document.removeEventListener("compositionend", onCompEnd, true);
     };
     const onEsc = (ev) => {
-      if (ev.key === "Escape") close();
+      if (isAclImeComposing(ev, modalImeState)) return;
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+        close();
+      }
     };
     overlay.addEventListener("click", (ev) => {
       if (ev.target === overlay || ev.target.closest("[data-modal-close]")) close();
     });
+    activeModalClosers.add(close);
+    document.addEventListener("compositionstart", onCompStart, true);
+    document.addEventListener("compositionend", onCompEnd, true);
     document.addEventListener("keydown", onEsc);
     document.body.appendChild(overlay);
     if (typeof onMount === "function") onMount(overlay, close);
@@ -1957,6 +2064,10 @@
   }
 
   function closeActiveModals() {
+    Array.from(activeModalClosers).forEach((closer) => {
+      try { closer(); } catch (_) { /* ignore */ }
+    });
+    activeModalClosers.clear();
     if (typeof document === "undefined") return;
     Array.from(document.querySelectorAll("[data-acl-modal], [data-acl-popover]")).forEach((el) => {
       if (el.parentNode) el.parentNode.removeChild(el);
@@ -2022,11 +2133,15 @@
       if (!btn) return;
       btn.addEventListener("click", async () => {
         close();
-        await host.withBusy("正在原子应用权限变更…", async () => {
-          await host.api.aclBatch(Object.assign({ dry_run: false }, plan));
-          host.toast("权限方案已生效", "ok");
-          await host.refreshInPlace();
-        });
+        try {
+          await host.withBusy("正在原子应用权限变更…", async () => {
+            await host.api.aclBatch(Object.assign({ dry_run: false }, plan));
+            host.toast("权限方案已生效", "ok");
+            await host.refreshInPlace();
+          });
+        } catch (err) {
+          host.toast("应用权限变更失败：" + ((err && err.message) || "请稍后重试"), "error");
+        }
       });
     });
   }
@@ -2478,50 +2593,132 @@
       });
     }
 
-    // IME-safe instant search for picker & matrix
-    const bindImeSearch = (inputEl, getVal, setVal) => {
+    const bindPickerListHandlers = (scopeRoot) => {
+      if (!scopeRoot) return;
+      $$("[data-acl-pick]", scopeRoot).forEach((btn) => {
+        btn.addEventListener("click", () => {
+          uiState.selected = btn.dataset.aclPick;
+          host.rerenderLocal(data);
+        });
+      });
+      $$("[data-acl-open-inspect]", scopeRoot).forEach((btn) => {
+        btn.addEventListener("click", () => {
+          if (typeof host.openMemoryInspect === "function") {
+            host.openMemoryInspect({ scope: "private", q: btn.dataset.aclOpenInspect || "" });
+          } else {
+            host.toast("请前往左侧「记忆库 → 记忆检视」搜索 " + (btn.dataset.aclOpenInspect || "webchat!"), "ok");
+          }
+        });
+      });
+      const sFold = $("#aclSystemFold", scopeRoot);
+      if (sFold) {
+        sFold.addEventListener("toggle", () => { uiState.systemOpen = sFold.open; });
+      }
+      const wFold = $("#aclWebchatFold", scopeRoot);
+      if (wFold) {
+        wFold.addEventListener("toggle", () => { uiState.webchatOpen = wFold.open; });
+      }
+    };
+
+    const patchPickerListInPlace = () => {
+      const wrap = $("#aclPickerListWrap", node);
+      if (!wrap) {
+        host.rerenderLocal(data);
+        return;
+      }
+      wrap.innerHTML = renderPickerListMarkup(model, host);
+      bindPickerListHandlers(wrap);
+    };
+
+    // IME-safe instant search for picker & matrix (localized DOM patch, zero full-page rebuild)
+    const bindImeSearch = (inputEl, getVal, setVal, onPatch) => {
       if (!inputEl) return;
-      let composing = false;
+      const imeState = createAclImeState();
       let timer = null;
       const commit = () => {
-        if (composing) return;
+        if (imeState.composing) return;
         const next = inputEl.value.trim();
         if (next === getVal()) return;
         setVal(next);
-        host.rerenderLocal(data);
+        onPatch();
       };
-      inputEl.addEventListener("compositionstart", () => { composing = true; });
+      inputEl.addEventListener("compositionstart", () => markAclImeStart(imeState));
       inputEl.addEventListener("compositionend", () => {
-        composing = false;
+        markAclImeEnd(imeState);
         commit();
       });
-      inputEl.addEventListener("input", () => {
-        if (composing) return;
+      inputEl.addEventListener("input", (ev) => {
+        if (isAclImeComposing(ev, imeState)) return;
         if (timer) window.clearTimeout(timer);
         timer = window.setTimeout(commit, 160);
       });
       inputEl.addEventListener("keydown", (ev) => {
-        if (ev.key === "Enter" && !composing) {
+        if (ev.key === "Enter" && !isAclImeComposing(ev, imeState)) {
           if (timer) window.clearTimeout(timer);
           commit();
         }
       });
     };
-    bindImeSearch($("#aclPickerSearch", node), () => uiState.query, (v) => { uiState.query = v; });
-    bindImeSearch($("#aclMxSearch", node), () => uiState.matrixQuery, (v) => { uiState.matrixQuery = v; uiState.matrixPage = 0; });
+    bindImeSearch($("#aclPickerSearch", node), () => uiState.query, (v) => { uiState.query = v; }, patchPickerListInPlace);
+    bindImeSearch($("#aclMxSearch", node), () => uiState.matrixQuery, (v) => { uiState.matrixQuery = v; uiState.matrixPage = 0; }, () => {
+      const contentWrap = $("#aclMxContentWrap", node);
+      const pagerWrap = $("#aclMxPagerWrap", node);
+      if (!contentWrap || !pagerWrap) {
+        host.rerenderLocal(data);
+        return;
+      }
+      const { matrixHtml, pager } = buildMatrixTableAndPager(model, host);
+      contentWrap.innerHTML = matrixHtml;
+      pagerWrap.innerHTML = pager;
+      $$("[data-mx-page]", pagerWrap).forEach((btn) => {
+        btn.addEventListener("click", () => {
+          uiState.matrixPage = Math.max(0, Number(btn.dataset.mxPage) || 0);
+          host.rerenderLocal(data);
+        });
+      });
+      $$("[data-acl-jump-win]", contentWrap).forEach((btn) => {
+        btn.addEventListener("click", () => {
+          uiState.selected = btn.dataset.aclJumpWin;
+          uiState.mode = "window";
+          host.rerenderLocal(data);
+        });
+      });
+      if (typeof bindMatrixInteractiveGrid === "function") bindMatrixInteractiveGrid(contentWrap);
+    });
 
     // Copy window ID chip
     $$("[data-acl-copy-id]", node).forEach((btn) => {
       btn.addEventListener("click", async () => {
         const val = btn.dataset.aclCopyId || "";
+        let copied = false;
         try {
           if (navigator && navigator.clipboard && navigator.clipboard.writeText) {
             await navigator.clipboard.writeText(val);
-            host.toast("已复制窗口 ID：" + val, "ok");
-            return;
+            copied = true;
           }
         } catch (_) {}
-        host.toast("窗口 ID：" + val, "ok");
+        if (!copied && typeof document !== "undefined" && document.body) {
+          let area = null;
+          try {
+            area = document.createElement("textarea");
+            area.value = val;
+            area.setAttribute("readonly", "readonly");
+            area.style.position = "fixed";
+            area.style.top = "-9999px";
+            area.style.left = "-9999px";
+            area.style.opacity = "0";
+            document.body.appendChild(area);
+            area.focus();
+            area.select();
+            copied = typeof document.execCommand === "function" && Boolean(document.execCommand("copy"));
+            document.body.removeChild(area);
+          } catch (_) {
+            if (area && area.parentNode) {
+              try { area.parentNode.removeChild(area); } catch (__) {}
+            }
+          }
+        }
+        host.toast((copied ? "已复制窗口 ID：" : "窗口 ID：") + val, "ok");
       });
     });
 
@@ -2530,27 +2727,31 @@
       const o = parseWinKey(ownerKey);
       const r = parseWinKey(readerKey);
       if (!o.scope || !o.id || !r.scope || !r.id) return;
-      await host.withBusy("正在更新权限…", async () => {
-        if (action === "default" || action === "delete_rule") {
-          if (ruleId) {
-            await host.api.aclDelete({ id: ruleId });
-            host.toast("已恢复跟随默认策略", "ok");
+      try {
+        await host.withBusy("正在更新权限…", async () => {
+          if (action === "default" || action === "delete_rule") {
+            if (ruleId) {
+              await host.api.aclDelete({ id: ruleId });
+              host.toast("已恢复跟随默认策略", "ok");
+            }
+          } else {
+            const effect = action === "deny" ? "deny" : "allow";
+            await host.api.aclUpsert({
+              owner_scope: o.scope,
+              owner_id: o.id,
+              reader_scope: r.scope,
+              reader_id: r.id,
+              effect,
+              enabled: true,
+            });
+            host.toast(effect === "deny" ? "已设为显式拒绝" : "已设为显式允许", "ok");
           }
-        } else {
-          const effect = action === "deny" ? "deny" : "allow";
-          await host.api.aclUpsert({
-            owner_scope: o.scope,
-            owner_id: o.id,
-            reader_scope: r.scope,
-            reader_id: r.id,
-            effect,
-            enabled: true,
-          });
-          host.toast(effect === "deny" ? "已设为显式拒绝" : "已设为显式允许", "ok");
-        }
-        uiState.checkerResult = null;
-        await host.refreshInPlace();
-      });
+          uiState.checkerResult = null;
+          await host.refreshInPlace();
+        });
+      } catch (err) {
+        host.toast("更新权限失败：" + ((err && err.message) || "请稍后重试"), "error");
+      }
     };
 
     $$("[data-acl-set]", node).forEach((btn) => {
@@ -2587,19 +2788,23 @@
         if (!cur.scope || !cur.id) return;
         const capVal = triStateToValue(($("#aclCaptureTri", node) || {}).value || "inherit");
         const recVal = triStateToValue(($("#aclRecallTri", node) || {}).value || "inherit");
-        await host.withBusy("正在保存窗口策略…", async () => {
-          await host.api.aclPolicy({
-            window_scope: cur.scope,
-            window_id: cur.id,
-            read_mode: ($("#aclReadMode", node) || {}).value || "",
-            share_mode: ($("#aclShareMode", node) || {}).value || "",
-            capture_enabled: capVal,
-            recall_enabled: recVal,
+        try {
+          await host.withBusy("正在保存窗口策略…", async () => {
+            await host.api.aclPolicy({
+              window_scope: cur.scope,
+              window_id: cur.id,
+              read_mode: ($("#aclReadMode", node) || {}).value || "",
+              share_mode: ($("#aclShareMode", node) || {}).value || "",
+              capture_enabled: capVal,
+              recall_enabled: recVal,
+            });
+            uiState.checkerResult = null;
+            host.toast("窗口策略已保存", "ok");
+            await host.refreshInPlace();
           });
-          uiState.checkerResult = null;
-          host.toast("窗口策略已保存", "ok");
-          await host.refreshInPlace();
-        });
+        } catch (err) {
+          host.toast("保存窗口策略失败：" + ((err && err.message) || "请稍后重试"), "error");
+        }
       });
     }
 
@@ -2608,15 +2813,19 @@
       policyReset.addEventListener("click", async () => {
         const cur = parseWinKey(uiState.selected);
         if (!cur.scope || !cur.id) return;
-        await host.withBusy("正在恢复范围默认…", async () => {
-          await host.api.aclPolicyDelete({
-            window_scope: cur.scope,
-            window_id: cur.id,
+        try {
+          await host.withBusy("正在恢复范围默认…", async () => {
+            await host.api.aclPolicyDelete({
+              window_scope: cur.scope,
+              window_id: cur.id,
+            });
+            uiState.checkerResult = null;
+            host.toast("已恢复沿用范围默认策略", "ok");
+            await host.refreshInPlace();
           });
-          uiState.checkerResult = null;
-          host.toast("已恢复沿用范围默认策略", "ok");
-          await host.refreshInPlace();
-        });
+        } catch (err) {
+          host.toast("恢复范围默认失败：" + ((err && err.message) || "请稍后重试"), "error");
+        }
       });
     }
 
@@ -2702,9 +2911,10 @@
     });
 
     // Matrix hover crosshair + edge-aware click Popover
-    const mxGrid = $("#aclMxGrid", node);
-    const ribbon = $("#aclMxRibbon", node);
-    if (mxGrid) {
+    function bindMatrixInteractiveGrid(scopeRoot) {
+      const mxGrid = $("#aclMxGrid", scopeRoot);
+      const ribbon = $("#aclMxRibbon", scopeRoot);
+      if (!mxGrid) return;
       const clearHot = () => {
         $$(".is-hot", mxGrid).forEach((el) => el.classList.remove("is-hot"));
       };
@@ -2781,6 +2991,7 @@
         });
       });
     }
+    bindMatrixInteractiveGrid(node);
 
     // Global scope_control save
     const scopeSave = $("#aclScopeSave", node);
@@ -2791,11 +3002,15 @@
           const input = $('[data-scope-control="' + row[0] + '"]', node);
           if (input) values[row[0]] = input.checked;
         });
-        await host.withBusy("正在保存范围开关…", async () => {
-          await host.api.updateScopeControl(values);
-          host.toast("范围开关已保存", "ok");
-          await host.refreshInPlace();
-        });
+        try {
+          await host.withBusy("正在保存范围开关…", async () => {
+            await host.api.updateScopeControl(values);
+            host.toast("范围开关已保存", "ok");
+            await host.refreshInPlace();
+          });
+        } catch (err) {
+          host.toast("保存范围开关失败：" + ((err && err.message) || "请稍后重试"), "error");
+        }
       });
     }
   }
@@ -2806,6 +3021,7 @@
     MODE_SHORT,
     MATRIX_PAGE_SIZE,
     uiState,
+    setMode,
     winKey,
     parseWinKey,
     windowDisplayName,

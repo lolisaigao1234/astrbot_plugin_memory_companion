@@ -34,41 +34,29 @@ TIER_BY_DURABILITY = {
 
 PROTECTED_TAGS = frozenset({"manual", "protected", "keep", "no_decay"})
 
-# 亲密 / 身体 —— 用户要的是"这种话保留原文"：原话怎么说的，就怎么留着。
-# 注意：不收单字「胸/床/裸/脱」。它们会把「胸牌」「胸闷」「脱发」「裸色」
-# 「硬床」这类日常话误判成刻骨记忆，而一旦判错就被钉成永不归档（S9/S10）。
-INTIMATE_MARKERS = (
-    "做爱", "上床", "床事", "同床", "床上", "睡你", "睡我", "和你睡", "抱你睡",
-    "亲你", "舌吻", "深吻", "摸你", "摸我", "你的身体", "我的身体",
-    "赤裸", "裸体", "全裸", "脱衣", "脱光", "脱下", "脱掉", "内衣", "内裤", "高潮",
-    "呻吟", "喘息", "色色", "涩涩", "性欲", "发情", "湿了", "硬了", "射了",
-    "想要你", "占有你", "舔", "吻你", "胸部", "摸胸", "揉胸", "胸罩", "腿间",
-    "怀孕", "避孕", "套子", "调教", "抱我", "抱着我", "撒娇要",
+MEMORABLE_GEO_EVENT_KINDS = frozenset(
+    {"journey_milestone", "co_build_milestone", "milestone", "manual_pin"}
 )
 
-# 承诺 / 誓言 —— 说出口的话，比心情重要。
-COMMITMENT_MARKERS = (
-    "答应你", "答应我", "我保证", "我发誓", "发誓", "承诺", "约定", "说好了",
-    "不会离开", "不会丢下", "永远", "一直陪", "陪着你", "等着你", "回来找你",
-    "不会忘", "记住", "别忘",
-)
 
-# 里程碑 —— 第一次，是回头能看见的路标。
-MILESTONE_MARKERS = (
-    "第一次", "初见", "初次", "定情", "告白", "在一起", "纪念日", "生日",
-)
+def is_memorable_metadata(metadata: Any) -> bool:
+    """Return True when metadata carries durable milestone / visited-wishlist / memorable markers."""
+    if not isinstance(metadata, Mapping):
+        return False
+    geo_kind = str(metadata.get("geo_event_kind") or "").strip().lower()
+    if geo_kind in MEMORABLE_GEO_EVENT_KINDS:
+        return True
+    capsule_kind = str(metadata.get("capsule_kind") or "").strip().lower()
+    if capsule_kind in MEMORABLE_GEO_EVENT_KINDS:
+        return True
+    if str(metadata.get("wishlist_status") or "").strip().lower() == "visited":
+        return True
+    if metadata.get("memorable") is True:
+        return True
+    return False
 
-# 冲突 / 和好 —— 有过裂缝又补上的地方，最不该忘。
-CONFLICT_MARKERS = (
-    "吵架", "吵了", "冷战", "生气", "委屈", "道歉", "对不起", "和好", "原谅",
-    "误会", "哭", "难过", "受伤", "不安",
-)
 
-IMPRINT_MARKERS = (
-    INTIMATE_MARKERS + COMMITMENT_MARKERS + MILESTONE_MARKERS + CONFLICT_MARKERS
-)
-
-# 这些类型的记忆本身就是"她自己决定要记住的"，进来就高一档。
+# 这些类型的记忆本身就是"她自己决定要记住的"，在缺省 LLM 档位时给 important 兜底。
 STRONG_MEMORY_TYPES = frozenset(
     {
         "manual_memory",
@@ -86,20 +74,6 @@ def compact(text: Any, limit: int = 4000) -> str:
     if not value:
         return ""
     return value[: max(1, int(limit or 4000))]
-
-
-def marker_hits(text: str, markers: Iterable[str]) -> int:
-    """数"命中了几个不同的说法"，长词优先，避免「上床」连带「床」算两次。"""
-    if not text:
-        return 0
-    remaining = text
-    hits = 0
-    for marker in sorted((m for m in markers if m), key=len, reverse=True):
-        if marker in remaining:
-            hits += 1
-            # 命中过的片段不再参与后面的匹配：短语重叠不该重复计分。
-            remaining = remaining.replace(marker, "\u0000")
-    return hits
 
 
 def normalize_llm_tier(value: Any) -> str:
@@ -148,11 +122,15 @@ def classify_tier(
     if meta.get("hybrid_regex_demoted"):
         return TIER_NORMAL
 
+    memorable_floor = is_memorable_metadata(meta) and not bool(meta.get("degraded_summary"))
+
     # 优先采信总结 LLM 顺路给出的语义档位，并叠加确定性护栏：
     #   * 未通过证据门禁或已降级的候选摘要（含 degraded_summary）一律封死在 normal；
     #   * 群聊摘要最高封顶 important（绝不自动 imprint/pinned）；
     #   * 自动 imprint 必须满足 summary_quality == "normal" 且 confidence >= 0.7。
     llm_tier = normalize_llm_tier(meta.get("llm_memory_tier"))
+    if not llm_tier and bool(meta.get("llm_structured_authoritative")):
+        llm_tier = normalize_llm_tier(meta.get("memory_tier"))
     if llm_tier:
         effective_quality = str(summary_quality or meta.get("summary_quality") or "").strip().lower()
         evidence_ok = (
@@ -161,7 +139,7 @@ def classify_tier(
             and (not effective_quality or effective_quality == "normal")
         )
         if not evidence_ok:
-            return TIER_NORMAL
+            return TIER_IMPORTANT if memorable_floor else TIER_NORMAL
         conf_ok = True
         if confidence is not None:
             try:
@@ -172,58 +150,17 @@ def classify_tier(
             llm_tier = TIER_IMPORTANT
         if llm_tier == TIER_IMPRINT and not conf_ok:
             llm_tier = TIER_IMPORTANT
+        if memorable_floor and llm_tier == TIER_NORMAL:
+            return TIER_IMPORTANT
         return llm_tier
 
-    text = compact(content)
-    if not text:
-        return TIER_NORMAL
-
-    strong_type = str(memory_type or "").strip().lower() in STRONG_MEMORY_TYPES
-    intimate = marker_hits(text, INTIMATE_MARKERS)
-    commitment = marker_hits(text, COMMITMENT_MARKERS)
-    milestone = marker_hits(text, MILESTONE_MARKERS)
-    conflict = marker_hits(text, CONFLICT_MARKERS)
-
-    # 一个词不算数：真实库里「床」「抱我」这种词一天能出现几十次，
-    # 单命中就钉住会把八成摘要变成永不松动的石头（实测 imprint 曾冲到 1269 条、
-    # 占可检索行的 18%）。所以亲密/承诺都要攒够分量，且多数档位要求
-    # 这条记忆本身是她「决定要记住的」类型（strong_type）。
-    inferred_tier = TIER_NORMAL
-    if intimate >= 2:
-        inferred_tier = TIER_IMPRINT
-    # S9：一个亲密词 + 「她自己决定要记住的类型」不再直接钉成刻骨。
-    # 那条短路径等于让一条消息就能把记忆推到 imprint → pinned → 永不归档，
-    # 判错一次就再也改不回来。现在要求两个互相独立的信号：
-    #   * 亲密 + 承诺/里程碑（两个不同类别的内容信号），或
-    #   * 她自己决定要记住的类型 + 亲密 + 冲突（吵过又和好的那种）。
-    # 冲突词（生气/难过/哭）在摘要里太常见，所以单独配亲密词不够，
-    # 必须再加 strong_type，否则日常摘要会被误判成刻骨。
-    elif intimate >= 1 and (commitment >= 1 or milestone >= 1):
-        inferred_tier = TIER_IMPRINT
-    elif strong_type and intimate >= 1 and conflict >= 1:
-        inferred_tier = TIER_IMPRINT
-    elif commitment >= 3:
-        inferred_tier = TIER_IMPRINT
-    elif milestone and commitment >= 2:
-        inferred_tier = TIER_IMPRINT
-    elif milestone and strong_type:
-        inferred_tier = TIER_IMPRINT
-    elif conflict >= 2 and strong_type:
-        inferred_tier = TIER_IMPRINT
-    # importance 不再用来抬档：真实库里 68% 的行拥挤在 0.8-0.9（天花板饱和），
-    # 拿它当「重要」判据等于所有记忆一样重要，也就等于没有轻重。
-    elif strong_type:
-        inferred_tier = TIER_IMPORTANT
-    elif commitment >= 2:
-        inferred_tier = TIER_IMPORTANT
-    elif milestone >= 2:
-        inferred_tier = TIER_IMPORTANT
-    elif milestone and conflict:
-        inferred_tier = TIER_IMPORTANT
-
-    if scope_key == "group" and memory_type_key == "conversation_summary" and inferred_tier == TIER_IMPRINT:
+    # 无结构化 llm_memory_tier 时的确定性无词表兜底：
+    # 强语义记忆类型或可纪念地理里程碑归 important，其余归 normal（绝不靠中文子串盲钉 imprint）。
+    if not compact(content):
+        return TIER_IMPORTANT if memorable_floor else TIER_NORMAL
+    if memory_type_key in STRONG_MEMORY_TYPES or memorable_floor:
         return TIER_IMPORTANT
-    return inferred_tier
+    return TIER_NORMAL
 
 
 def durability_for_tier(tier: str) -> str:
@@ -272,6 +209,8 @@ def is_protected_from_retention(
             return True
         if metadata.get("keep_forever"):
             return True
+        if is_memorable_metadata(metadata):
+            return True
     return False
 
 
@@ -316,6 +255,21 @@ def apply_tier_to_record(record: Any) -> str:
     if tier == TIER_IMPRINT and (tag_set & PROTECTED_TAGS):
         metadata["memory_tier_manual"] = True
         protected = True
+    if (
+        protected
+        or str(metadata.get("managed_by") or "").strip().lower() in {"memory_panel", "panel", "user"}
+        or str(getattr(record, "memory_type", "") or "").strip().lower() == "core_memory"
+    ):
+        metadata["memory_tier_source"] = "manual"
+    elif metadata.get("hybrid_regex_demoted"):
+        metadata["memory_tier_source"] = "hybrid_regex_demoted"
+    elif normalize_llm_tier(metadata.get("llm_memory_tier")) or (
+        bool(metadata.get("llm_structured_authoritative"))
+        and normalize_llm_tier(metadata.get("memory_tier"))
+    ):
+        metadata["memory_tier_source"] = "llm_authoritative"
+    else:
+        metadata["memory_tier_source"] = "lexicon_fallback"
 
     current = str(getattr(record, "durability", "normal") or "normal").strip().lower()
     if (

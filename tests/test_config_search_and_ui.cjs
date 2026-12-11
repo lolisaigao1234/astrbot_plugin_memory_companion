@@ -348,9 +348,30 @@ test("module config: all 31 schema modules have pure-Chinese labels and fallback
   assert.equal(moduleLabel("unmapped_future_mod", { description: "未来新模块" }), "未来新模块");
   assert.equal(moduleLabel("unmapped_bare_mod", {}), "unmapped_bare_mod");
 
-  // 副标题优先 hint，不再回落暴露英文 key
+  // 副标题优先 hint，无 hint 时不再回落暴露英文 key
   assert.equal(moduleSubtitle("memory_humanization", realSchema.memory_humanization), realSchema.memory_humanization.hint);
-  assert.equal(moduleSubtitle("identity", realSchema.identity), "");
+  assert.equal(moduleSubtitle("identity", realSchema.identity), realSchema.identity.hint);
+  assert.equal(moduleSubtitle("identity", { description: "跨平台身份" }), "");
+
+  // 全部含英文枚举值的下拉项必须配备等长中文 labels 数组（AstrBot 原生配置页免猜英文）
+  let englishEnumCount = 0;
+  for (const [modId, modDef] of Object.entries(realSchema)) {
+    assert.ok(String(modDef.hint || "").trim().length > 0, `模块 ${modId} 缺少中文 hint`);
+    for (const [fieldKey, fieldDef] of Object.entries(modDef.items || {})) {
+      if (!Array.isArray(fieldDef.options) || fieldDef.options.length === 0) continue;
+      const hasAsciiOption = fieldDef.options.some((opt) => /[A-Za-z_]/.test(String(opt)));
+      if (!hasAsciiOption) continue;
+      englishEnumCount += 1;
+      assert.ok(
+        Array.isArray(fieldDef.labels) && fieldDef.labels.length === fieldDef.options.length,
+        `_conf_schema.json ${modId}.${fieldKey} 含英文 options，必须配齐等长中文 labels`
+      );
+      for (const lbl of fieldDef.labels) {
+        assert.ok(/[\u4e00-\u9fff]/.test(String(lbl)), `${modId}.${fieldKey} 的 labels 条目应含中文: ${lbl}`);
+      }
+    }
+  }
+  assert.ok(englishEnumCount >= 12, `预期至少校验 12 个英文枚举项，实际为 ${englishEnumCount}`);
 
   // CONFIG_COMMON_KEYS 补齐核验
   assert.ok(CONFIG_COMMON_KEYS.identity.includes("merge_platform_accounts"));
@@ -932,7 +953,7 @@ test("performance view and migrate DB health card: render semantic markup and ze
   assert.ok(pStart > 0 && pEnd > pStart, "应在 app.js 中找到 视图：性能调优 区块");
 
   const views = {};
-  vm.runInNewContext(appSource.slice(pStart, pEnd), {
+  const perfCtx = {
     window: { setTimeout: () => 1, clearTimeout: () => {} },
     state: { view: "performance", pendingViewFocus: null, configSchema: null },
     defineView: (id, cfg) => { views[id] = cfg; },
@@ -955,7 +976,12 @@ test("performance view and migrate DB health card: render semantic markup and ze
     prefersReducedMotion: () => false,
     requestAnimationFrame: (fn) => fn(),
     go: async () => {},
-  });
+  };
+  vm.runInNewContext(
+    appSource.slice(pStart, pEnd) +
+      "\nthis.__isPerfZeroAutoParam = isPerfZeroAutoParam;\nthis.__parseInputToRawValue = parseInputToRawValue;",
+    perfCtx
+  );
 
   const sampleTuning = {
     profile: "eco",
@@ -1014,6 +1040,61 @@ test("performance view and migrate DB health card: render semantic markup and ze
   assert.ok(perfHtml.includes("展开高级性能微调"));
   assert.ok(perfHtml.includes("调大：读盘更少"));
   assert.ok(perfHtml.includes("前往数据库体检与一键瘦身"));
+
+  // Verify range_bound clamping does NOT mislabel as RAM OOM, and mixed clamping separates both banners
+  const rangeOnlyHtml = views.performance.render({
+    ...sampleTuning,
+    clamped_fields: [
+      {
+        key: "memory_injection.hook_request_budget_seconds",
+        label: "回复前记忆等待上限",
+        kind: "range_bound",
+        reason: "「回复前记忆等待上限」已从 0.05 秒自动限幅为 0.1 秒（低于安全下限，已调整至最小值）",
+      },
+    ],
+  });
+  assert.ok(rangeOnlyHtml.includes("已触发参数安全范围自动调整"));
+  assert.ok(!rangeOnlyHtml.includes("已触发防爆内存安全限幅"));
+
+  const mixedClampHtml = views.performance.render({
+    ...sampleTuning,
+    clamped_fields: [
+      {
+        key: "performance.sqlite_cache_size_mb",
+        label: "数据库页缓存",
+        kind: "ram_oom",
+        reason: "防爆内存保护：已限幅至 102 MB",
+      },
+      {
+        key: "memory_injection.hook_request_budget_seconds",
+        label: "回复前记忆等待上限",
+        kind: "range_bound",
+        reason: "「回复前记忆等待上限」已从 0.05 秒自动限幅为 0.1 秒",
+      },
+    ],
+  });
+  assert.ok(mixedClampHtml.includes("已触发防爆内存安全限幅（1 项）"));
+  assert.ok(mixedClampHtml.includes("已触发参数安全范围自动调整（1 项）"));
+
+  // Verify float & int zero_means_auto helpers treat <= 0 / blank as follow-tier sentinel (null)
+  const floatBudgetParam = {
+    key: "memory_injection.hook_request_budget_seconds",
+    value_type: "float",
+    display_scale: 1,
+    zero_means_auto: true,
+  };
+  assert.equal(perfCtx.__isPerfZeroAutoParam(floatBudgetParam), true);
+  assert.equal(perfCtx.__parseInputToRawValue(floatBudgetParam, { value: "0" }), null);
+  assert.equal(perfCtx.__parseInputToRawValue(floatBudgetParam, { value: "0.0" }), null);
+  assert.equal(perfCtx.__parseInputToRawValue(floatBudgetParam, { value: "-1" }), null);
+  assert.equal(perfCtx.__parseInputToRawValue(floatBudgetParam, { value: "   " }), null);
+  assert.equal(perfCtx.__parseInputToRawValue(floatBudgetParam, { value: "0.05" }), 0.05);
+  assert.equal(perfCtx.__parseInputToRawValue(floatBudgetParam, { value: "2.5" }), 2.5);
+  assert.equal(
+    (appSource.match(/function\s+isPerfZeroAutoParam\s*\(/g) || []).length,
+    1,
+    "isPerfZeroAutoParam 在 app.js 中应仅有唯一定义"
+  );
 
   // 2) Verify migrate view renderDbHealthCard renders KPIs, vector bar, recommendations, preflight warning, and shrink report
   const migStart = appSource.indexOf("/* ============================================================\r\n   视图：维护与迁移");
@@ -1539,6 +1620,13 @@ test("migrate view displays allowed server directories with one-click copy butto
     apiGet: async (url) => {
       loadedRoutes.push(url);
       if (url === "/maintenance/db_health") return { health: {} };
+      if (url === "/maintenance/livingmemory-orphans/status") {
+        return { ok: true, orphan_status: { total_livingmemory: 0, orphan_total: 0 }, binding_targets: [] };
+      }
+      if (url.startsWith("/maintenance/mutation-ledger")) return { data: { items: [], total: 0, ttl_days: 30 } };
+      if (url === "/maintenance/health-clinic/scan") {
+        return { scan: { probes: [], healthy_count: 5, issue_count: 0, total_probes: 5 } };
+      }
       assert.equal(url, "/operations/preset");
       return {
         preset: { preset: "standard" },
@@ -1581,7 +1669,13 @@ test("migrate view displays allowed server directories with one-click copy butto
   vm.runInNewContext(appSource.slice(start, sliceEnd), sandbox);
 
   const loaded = await views.migrate.load();
-  assert.deepEqual(loadedRoutes.sort(), ["/maintenance/db_health", "/operations/preset"]);
+  assert.deepEqual(loadedRoutes.sort(), [
+    "/maintenance/db_health",
+    "/maintenance/health-clinic/scan",
+    "/maintenance/livingmemory-orphans/status",
+    "/maintenance/mutation-ledger?limit=50",
+    "/operations/preset",
+  ]);
   const html = views.migrate.render(loaded);
   assert.ok(html.includes("主库总占用"));
   assert.ok(html.includes("/AstrBot/data/plugin_data/astrbot_plugin_memory_companion/exports"));
@@ -2198,7 +2292,7 @@ test("people.js: IME guard, local pinyin person search, Ctrl+K config search mod
   );
 });
 
-test("app.js shell: cinema keyboard isolation, globalSearch IME guard, deep-link boot parsing, and clean peopleHref back-link", () => {
+test("app.js shell: cinema keyboard isolation, globalSearch IME guard, deep-link boot parsing, and clean peopleHref back-link", async () => {
   const appSource = fs.readFileSync(APP_JS_PATH, "utf8");
   const docListeners = {};
   const nodeMap = {};
@@ -2295,12 +2389,15 @@ test("app.js shell: cinema keyboard isolation, globalSearch IME guard, deep-link
   const backHref = vm.runInContext("peopleHref()", ctx);
   assert.equal(backHref, "./people.html?theme=dark&asset_token=tok9", "返回人物页链接应剥离 view/focus 等瞬态深链参数");
 
-  // 2) #globalSearch IME 保护：isComposing Enter 不触发跳转
+  // 2) #globalSearch IME 保护：isComposing Enter 以及 compositionend 后 80ms 宽限窗内 Enter 均不触发跳转
   nodeMap.globalSearch.value = "向量";
   nodeMap.globalSearch.fire("compositionstart");
   nodeMap.globalSearch.fire("keydown", { key: "Enter", isComposing: true, keyCode: 229 });
   assert.equal(goCalls.length, 0, "globalSearch IME 组词回车不得误跳转");
   nodeMap.globalSearch.fire("compositionend");
+  nodeMap.globalSearch.fire("keydown", { key: "Enter", isComposing: false });
+  assert.equal(goCalls.length, 0, "Safari compositionend 后 80ms 宽限窗内 Enter 不得误跳转");
+  await new Promise((r) => setTimeout(r, 95));
   nodeMap.globalSearch.fire("keydown", { key: "Enter", isComposing: false });
   assert.equal(goCalls.length, 1);
   assert.equal(goCalls[0].v, "inspect");

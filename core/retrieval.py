@@ -8,7 +8,7 @@ import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Iterable, Mapping
 
 from .astrbot_compat import logger
@@ -59,20 +59,67 @@ def _ascii_word_pattern(term: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])")
 
 
+_TRANSIENT_PROVIDER_ERROR_RE = re.compile(
+    r"(?i)(?:\b(?:502|503|504|429)\b|bad gateway|service unavailable|gateway timeout|timed?\s*out|timeout)"
+)
+_VEC_SCORE_RE = re.compile(r"(?:^|[;\s,])(?:vector|vec)=([0-9]+(?:\.[0-9]+)?)")
+_BM25_SCORE_RE = re.compile(r"(?:^|[;\s,])(?:bm25|lex|fts)=([0-9]+(?:\.[0-9]+)?)")
+
+
+@dataclass(slots=True)
+class _InflightEmbeddingOutcome:
+    vector: list[float] | None = None
+    error: Exception | None = None
+    leader_cancelled: bool = False
+
+
+class _SharedInflightEmbeddingError(Exception):
+    """Internal wrapper distinguishing Follower shared-flight errors from Leader errors."""
+
+    def __init__(self, cause: Exception) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+
+
+_QUERY_EMBEDDING_INFLIGHT_LOCK = threading.Lock()
+_QUERY_EMBEDDING_INFLIGHT: dict[
+    tuple[int, int, str, str], asyncio.Future[_InflightEmbeddingOutcome]
+] = {}
+
+
+def is_transient_provider_failure(error: BaseException) -> bool:
+    """Return True for transient upstream 502/503/504/Timeout/connection failures."""
+    if isinstance(error, (asyncio.TimeoutError, TimeoutError, ConnectionError)):
+        return True
+    for attr in ("status_code", "status", "http_status", "code"):
+        val = getattr(error, attr, None)
+        if isinstance(val, int) and val in {429, 502, 503, 504}:
+            return True
+    resp = getattr(error, "response", None)
+    if resp is not None:
+        resp_status = getattr(resp, "status_code", None) or getattr(resp, "status", None)
+        if isinstance(resp_status, int) and resp_status in {429, 502, 503, 504}:
+            return True
+    text = f"{type(error).__name__}: {error}"
+    return bool(_TRANSIENT_PROVIDER_ERROR_RE.search(text))
+
+
 @dataclass(slots=True)
 class _BreakerState:
     consecutive_failures: int = 0
     open_until: float = 0.0
     half_open_in_flight: bool = False
+    trip_count: int = 0
 
 
 class RerankCircuitBreaker:
-    """Thread-safe per-provider circuit breaker for failing/timing-out rerank providers.
+    """Thread-safe per-provider circuit breaker for failing/timing-out rerank/embedding providers.
 
     Tracks consecutive transport/timeout/provider exceptions across per-turn
     ``RetrievalEngine`` instances. Once ``failure_threshold`` consecutive failures
-    occur, subsequent requests skip the rerank call for ``cooldown_seconds`` with
-    reason ``rerank_circuit_open``, then allow a single half-open probe.
+    occur, subsequent requests skip the provider call for ``cooldown_seconds``
+    (optionally backing off exponentially up to ``max_cooldown_seconds`` on
+    consecutive trips/failed probes), then allow a single half-open probe.
     """
 
     @staticmethod
@@ -101,19 +148,56 @@ class RerankCircuitBreaker:
         *,
         failure_threshold: int = 2,
         cooldown_seconds: float = 60.0,
+        max_cooldown_seconds: float | None = None,
+        backoff_factor: float = 2.0,
     ) -> None:
         self._lock = threading.Lock()
         self.failure_threshold = self._normalize_threshold(failure_threshold)
         self.cooldown_seconds = self._normalize_cooldown(cooldown_seconds)
+        norm_max = (
+            self._normalize_cooldown(max_cooldown_seconds)
+            if max_cooldown_seconds is not None
+            else self.cooldown_seconds
+        )
+        self.max_cooldown_seconds = max(self.cooldown_seconds, norm_max) if self.cooldown_seconds > 0.0 else 0.0
+        try:
+            factor = float(backoff_factor)
+        except (TypeError, ValueError, OverflowError):
+            factor = 2.0
+        self.backoff_factor = factor if math.isfinite(factor) and factor >= 1.0 else 2.0
         self._states: dict[str, _BreakerState] = {}
 
-    def configure(self, *, failure_threshold: int, cooldown_seconds: float) -> None:
+    def configure(
+        self,
+        *,
+        failure_threshold: int,
+        cooldown_seconds: float,
+        max_cooldown_seconds: float | None = None,
+    ) -> None:
         """Update breaker thresholds dynamically without dropping active state."""
         with self._lock:
             self.failure_threshold = self._normalize_threshold(failure_threshold)
             self.cooldown_seconds = self._normalize_cooldown(cooldown_seconds)
+            norm_max = (
+                self._normalize_cooldown(max_cooldown_seconds)
+                if max_cooldown_seconds is not None
+                else self.cooldown_seconds
+            )
+            self.max_cooldown_seconds = max(self.cooldown_seconds, norm_max) if self.cooldown_seconds > 0.0 else 0.0
             if self.failure_threshold <= 0 or self.cooldown_seconds <= 0.0:
                 self._states.clear()
+
+    def is_open(self, provider_id: str, *, now: float | None = None) -> bool:
+        """Return True when ``provider_id`` is currently inside an open cooldown window."""
+        key = clean_text(provider_id, 160) or "<auto>"
+        current = time.monotonic() if now is None else float(now)
+        with self._lock:
+            if self.failure_threshold <= 0 or self.cooldown_seconds <= 0.0:
+                return False
+            state = self._states.get(key)
+            if state is None or state.open_until <= 0.0:
+                return False
+            return current < state.open_until
 
     def allow_request(self, provider_id: str, *, now: float | None = None) -> tuple[bool, bool]:
         """Return ``(allowed, is_half_open_probe)`` for ``provider_id``."""
@@ -159,7 +243,14 @@ class RerankCircuitBreaker:
             state.half_open_in_flight = False
             state.consecutive_failures += 1
             if is_probe or state.consecutive_failures >= self.failure_threshold:
-                state.open_until = current + self.cooldown_seconds
+                state.trip_count += 1
+                scaled = self.cooldown_seconds * (self.backoff_factor ** max(0, state.trip_count - 1))
+                effective_cooldown = (
+                    min(self.max_cooldown_seconds, scaled)
+                    if self.max_cooldown_seconds > 0.0
+                    else self.cooldown_seconds
+                )
+                state.open_until = current + effective_cooldown
 
     def release_probe(self, provider_id: str) -> None:
         """Release an aborted half-open probe without counting cancellation as a failure."""
@@ -170,6 +261,9 @@ class RerankCircuitBreaker:
                 state.half_open_in_flight = False
 
 
+ProviderCircuitBreaker = RerankCircuitBreaker
+
+
 class RetrievalEngine:
     DEFAULT_MATERIALIZE_LIMIT = 2000
     MAX_BLOCKED_INDEX_PER_RULE = 5000
@@ -177,6 +271,7 @@ class RetrievalEngine:
     # importance-priority and current-window scans are session state, not query
     # evidence, so they stay out of IDF statistics and route agreement.
     _QUERY_AWARE_ROUTE_SOURCES = frozenset({"fts", "keyword", "vector", "time_window"})
+    _QUERY_AWARE_ROUTE_FAMILIES = frozenset({"lexical", "vector", "time"})
     def __init__(
         self,
         store: MemoryStore,
@@ -187,8 +282,10 @@ class RetrievalEngine:
         rerank_provider_id: str = "",
         rerank_candidate_multiplier: int = 5,
         rerank_candidate_limit: int = 32,
+        rerank_prefusion_window: int = 16,
         rerank_timeout_ms: int = MAX_MODEL_CALL_TIMEOUT_MS,
         rerank_circuit_breaker: RerankCircuitBreaker | None = None,
+        embedding_circuit_breaker: RerankCircuitBreaker | None = None,
         latency_budget_ms: int = 0,
         query_vector_cache_ttl_seconds: float = 0.0,
         query_vector_cache: dict[Any, tuple[float, list[float]]] | None = None,
@@ -231,8 +328,10 @@ class RetrievalEngine:
         self.rerank_provider_id = clean_text(rerank_provider_id, 160)
         self.rerank_candidate_multiplier = max(1, int(rerank_candidate_multiplier or 5))
         self.rerank_candidate_limit = max(1, int(rerank_candidate_limit or 32))
+        self.rerank_prefusion_window = max(4, int(rerank_prefusion_window or 16))
         self.rerank_timeout_ms = bounded_model_call_timeout_ms(rerank_timeout_ms)
         self.rerank_circuit_breaker = rerank_circuit_breaker
+        self.embedding_circuit_breaker = embedding_circuit_breaker
         # A latency budget is spent on optional model calls, never on results.
         # Lowering top_k to go faster removes exactly the context this plugin
         # exists to supply, so the speed has to come from somewhere else.
@@ -944,12 +1043,8 @@ class RetrievalEngine:
             }
             return ranked
 
-        pool_size = min(
-            len(ranked),
-            max(max(1, int(final_limit or 1)) * self.rerank_candidate_multiplier, max(1, int(final_limit or 1))),
-            self.rerank_candidate_limit,
-        )
-        pool = ranked[:pool_size]
+        pool, rest, prefused_trimmed = self._select_prefused_rerank_pool(ranked, final_limit)
+        pool_size = len(pool)
         rerank_pool: list[SearchResult] = []
         documents: list[str] = []
         for item in pool:
@@ -960,6 +1055,8 @@ class RetrievalEngine:
             documents.append(document)
         filtered_count = pool_size - len(rerank_pool)
         request_shape = self._rerank_request_shape(query_text, documents)
+        if prefused_trimmed > 0:
+            request_shape["rerank_prefused_trimmed"] = prefused_trimmed
         if not documents:
             path = "fallback_basic" if self.retrieval_mode == "rerank" else "basic"
             self.last_path_info = {
@@ -1035,6 +1132,34 @@ class RetrievalEngine:
             }
             return ranked
 
+        # Align reranked and un-reranked candidates onto a single monotonic [0, 1]
+        # scale so un-reranked tail items (which retain raw local fusion scores
+        # such as 1.2–3.5+) can never outrank cross-encoder winners in downstream
+        # MMR diversification or InjectionComposer (score + importance * 0.25).
+        reranked_ids = {item.memory.id for item in reranked if item.memory.id}
+        reranked_obj_ids = {id(item) for item in reranked}
+        unreranked_pool: list[SearchResult] = []
+        seen_pool_ids: set[str] = set(reranked_ids)
+        for item in pool:
+            memory_id = item.memory.id
+            if memory_id:
+                if memory_id in seen_pool_ids:
+                    continue
+                seen_pool_ids.add(memory_id)
+            elif id(item) in reranked_obj_ids:
+                continue
+            unreranked_pool.append(item)
+        unreranked_all = [*unreranked_pool, *rest]
+        if unreranked_all:
+            scaled_reranked = self._rescale_reranked_band(reranked, floor=0.35)
+            scaled_tail = self._rescale_unreranked_tail(unreranked_all, low=0.01, high=0.09)
+            scaled_unreranked_pool = scaled_tail[: len(unreranked_pool)]
+            scaled_rest = scaled_tail[len(unreranked_pool) :]
+        else:
+            scaled_reranked = reranked
+            scaled_unreranked_pool = []
+            scaled_rest = []
+
         # R5：锚定关闭时连锚点计算都省掉（_rerank_anchor_results 是 O(pool) 的
         # 全量词法复核，不该为默认关闭的功能付成本）。
         anchors = (
@@ -1044,16 +1169,18 @@ class RetrievalEngine:
         )
         merged: list[SearchResult] = []
         seen: set[str] = set()
-        for item in [*reranked, *pool]:
+        for item in [*scaled_reranked, *scaled_unreranked_pool]:
             memory_id = item.memory.id
             if memory_id and memory_id in seen:
                 continue
             if memory_id:
                 seen.add(memory_id)
             merged.append(item)
-        rest = ranked[pool_size:]
+        if anchors:
+            merged_by_id = {item.memory.id: item for item in merged if item.memory.id}
+            anchors = [merged_by_id.get(item.memory.id, item) for item in anchors]
         anchor_floor_applied = self._apply_anchor_floor(
-            merged, anchors, reranked, max(1, int(final_limit or 1))
+            merged, anchors, scaled_reranked, max(1, int(final_limit or 1))
         )
         self.last_path_info = {
             "mode": self.retrieval_mode,
@@ -1063,13 +1190,189 @@ class RetrievalEngine:
             "candidate_count": len(ranked),
             "rerank_pool": len(rerank_pool),
             "rerank_filtered": filtered_count,
-            "reranked_count": len(reranked),
+            "reranked_count": len(scaled_reranked),
             "lexical_anchors": len(anchors),
             "anchor_floor_applied": anchor_floor_applied,
             **request_shape,
             **self._rank_path_info,
         }
-        return merged + rest
+        return merged + scaled_rest
+
+    @staticmethod
+    def _with_scaled_score(item: SearchResult, new_score: float) -> SearchResult:
+        breakdown = getattr(item, "score_breakdown", None)
+        if isinstance(breakdown, dict):
+            updated_breakdown = dict(breakdown)
+            updated_breakdown["final_score"] = round(max(0.0, float(new_score)), 4)
+        else:
+            updated_breakdown = breakdown
+        return SearchResult(
+            memory=item.memory,
+            score=float(new_score),
+            reason=item.reason,
+            score_breakdown=updated_breakdown,
+        )
+
+    @classmethod
+    def _rescale_reranked_band(
+        cls,
+        reranked: list[SearchResult],
+        *,
+        floor: float = 0.35,
+    ) -> list[SearchResult]:
+        """Affine-lift reranked [0, 1] scores into [floor, 1.0] when an un-reranked tail exists."""
+        span = max(0.0, 1.0 - floor)
+        return [
+            cls._with_scaled_score(
+                item,
+                floor + span * max(0.0, min(1.0, float(item.score or 0.0))),
+            )
+            for item in reranked
+        ]
+
+    @classmethod
+    def _rescale_unreranked_tail(
+        cls,
+        tail: list[SearchResult],
+        *,
+        low: float = 0.01,
+        high: float = 0.09,
+    ) -> list[SearchResult]:
+        """Monotonically compress un-reranked tail scores strictly below the reranked band."""
+        if not tail:
+            return []
+        raw_scores = [float(item.score or 0.0) for item in tail]
+        raw_min = min(raw_scores)
+        raw_max = max(raw_scores)
+        span = raw_max - raw_min
+        band = max(0.0, high - low)
+        if span > 0.0:
+            return [
+                cls._with_scaled_score(
+                    item,
+                    low + band * ((raw - raw_min) / span),
+                )
+                for item, raw in zip(tail, raw_scores)
+            ]
+        mid = low + band * 0.5
+        return [cls._with_scaled_score(item, mid) for item in tail]
+
+    @staticmethod
+    def _is_reranked_result(item: SearchResult) -> bool:
+        breakdown = getattr(item, "score_breakdown", None)
+        if isinstance(breakdown, dict):
+            channels = breakdown.get("channels")
+            if isinstance(channels, (list, tuple, set)) and "rerank" in channels:
+                return True
+        reason = str(getattr(item, "reason", "") or "")
+        return "retrieval_path=rerank" in reason
+
+    def _select_prefused_rerank_pool(
+        self,
+        ranked: list[SearchResult],
+        final_limit: int,
+    ) -> tuple[list[SearchResult], list[SearchResult], int]:
+        """Select a compact BM25+vector pre-fused rerank pool without dropping specialists.
+
+        When the configured candidate window exceeds the optimal cross-encoder
+        budget, preserve the highest-scoring fused candidates plus dedicated
+        reserve slots for top vector-only and BM25/lexical specialists from the
+        remaining configured pool so top-K recall stays lossless while cutting
+        rerank token cost.
+        """
+        safe_limit = max(1, int(final_limit or 1))
+        configured_cap = min(
+            len(ranked),
+            max(safe_limit * self.rerank_candidate_multiplier, safe_limit),
+            self.rerank_candidate_limit,
+        )
+        optimal_window = min(
+            configured_cap,
+            max(safe_limit * 2 + 4, 12),
+            self.rerank_prefusion_window,
+        )
+        if configured_cap <= optimal_window:
+            return list(ranked[:configured_cap]), list(ranked[configured_cap:]), 0
+
+        primary_slots = min(optimal_window, max(safe_limit, optimal_window - 4))
+        selected_indices: list[int] = list(range(primary_slots))
+        selected_set: set[int] = set(selected_indices)
+        reserve_budget = optimal_window - len(selected_indices)
+
+        if reserve_budget > 0 and configured_cap > primary_slots:
+            vec_candidates: list[tuple[float, int]] = []
+            lex_candidates: list[tuple[float, int]] = []
+            for idx in range(primary_slots, configured_cap):
+                item = ranked[idx]
+                reason = str(getattr(item, "reason", "") or "")
+                breakdown = getattr(item, "score_breakdown", None)
+                has_sb_vec = (
+                    isinstance(breakdown, dict)
+                    and "vector" in breakdown
+                    and isinstance(breakdown.get("vector"), (int, float))
+                    and not isinstance(breakdown.get("vector"), bool)
+                )
+                has_sb_bm25 = (
+                    isinstance(breakdown, dict)
+                    and "bm25" in breakdown
+                    and isinstance(breakdown.get("bm25"), (int, float))
+                    and not isinstance(breakdown.get("bm25"), bool)
+                )
+                if has_sb_vec:
+                    vec_val = float(breakdown["vector"])
+                    if vec_val > 0.0:
+                        vec_candidates.append((vec_val, idx))
+                else:
+                    vec_m = _VEC_SCORE_RE.search(reason)
+                    if vec_m:
+                        vec_val = float(vec_m.group(1))
+                        if vec_val > 0.0:
+                            vec_candidates.append((vec_val, idx))
+                    elif "embedding" in reason:
+                        vec_candidates.append((float(item.score or 0.0), idx))
+
+                if has_sb_bm25:
+                    bm25_val = float(breakdown["bm25"])
+                    if bm25_val > 0.0:
+                        lex_candidates.append((bm25_val, idx))
+                else:
+                    bm25_m = _BM25_SCORE_RE.search(reason)
+                    if bm25_m:
+                        bm25_val = float(bm25_m.group(1))
+                        if bm25_val > 0.0:
+                            lex_candidates.append((bm25_val, idx))
+                    elif "fts" in reason or "keyword" in reason or "lexical" in reason:
+                        lex_candidates.append((float(item.score or 0.0), idx))
+            vec_candidates.sort(key=lambda pair: (-pair[0], pair[1]))
+            lex_candidates.sort(key=lambda pair: (-pair[0], pair[1]))
+            vec_quota = reserve_budget // 2
+            lex_quota = reserve_budget - vec_quota
+            for _score, idx in vec_candidates:
+                if vec_quota <= 0:
+                    break
+                if idx not in selected_set:
+                    selected_set.add(idx)
+                    selected_indices.append(idx)
+                    vec_quota -= 1
+            for _score, idx in lex_candidates:
+                if lex_quota <= 0:
+                    break
+                if idx not in selected_set:
+                    selected_set.add(idx)
+                    selected_indices.append(idx)
+                    lex_quota -= 1
+            for idx in range(primary_slots, configured_cap):
+                if len(selected_indices) >= optimal_window:
+                    break
+                if idx not in selected_set:
+                    selected_set.add(idx)
+                    selected_indices.append(idx)
+
+        selected_indices.sort()
+        pool = [ranked[idx] for idx in selected_indices]
+        rest = [ranked[idx] for idx in range(len(ranked)) if idx not in selected_set]
+        trimmed = max(0, configured_cap - len(pool))
+        return pool, rest, trimmed
 
     def _apply_anchor_floor(
         self,
@@ -1178,7 +1481,30 @@ class RetrievalEngine:
         return result
 
     def _mmr_diversify(self, ranked: list[SearchResult], selection_limit: int) -> list[SearchResult]:
-        """Reorder the head with MMR while preserving every candidate."""
+        """Reorder the head with MMR while preserving every candidate.
+
+        When cross-encoder reranking was applied to a subset of candidates,
+        diversify the reranked tier first so un-reranked tail items can never
+        leapfrog reranked winners under MMR redundancy penalties.
+        """
+        if len(ranked) < 2 or selection_limit <= 1:
+            return ranked
+        reranked_tier = [item for item in ranked if self._is_reranked_result(item)]
+        if 0 < len(reranked_tier) < len(ranked):
+            unreranked_tier = [item for item in ranked if not self._is_reranked_result(item)]
+            div_head = self._mmr_diversify_single(
+                reranked_tier, min(len(reranked_tier), max(1, int(selection_limit or 1)))
+            )
+            div_tail = self._mmr_diversify_single(
+                unreranked_tier, min(len(unreranked_tier), max(1, int(selection_limit or 1)))
+            )
+            return [*div_head, *div_tail]
+        return self._mmr_diversify_single(ranked, selection_limit)
+
+    def _mmr_diversify_single(
+        self, ranked: list[SearchResult], selection_limit: int
+    ) -> list[SearchResult]:
+        """Run deterministic MMR diversification on a single homogeneous tier."""
         if len(ranked) < 2 or selection_limit <= 1:
             return ranked
         head_size = min(len(ranked), max(int(selection_limit or 1) * 4, 16))
@@ -1863,8 +2189,14 @@ class RetrievalEngine:
                 end = end_at or start_at
                 if start is not None and end is not None:
                     if end <= start:
-                        end = start + timedelta(days=1)
+                        end = start + timedelta(seconds=1)
                     candidate_ranges.append((start, end))
+        valid_from_dt = self._parse_time(clean_text(getattr(memory, "valid_from", ""), 80))
+        valid_to_dt = self._parse_time(clean_text(getattr(memory, "valid_to", ""), 80))
+        if valid_from_dt is not None and valid_to_dt is not None:
+            if valid_to_dt <= valid_from_dt:
+                valid_to_dt = valid_from_dt + timedelta(seconds=1)
+            candidate_ranges.append((valid_from_dt, valid_to_dt))
         # Match actual event occurrence time (falling back to created_at only
         # when occurred_at is absent). Never include updated_at: background
         # decay/maintenance touches updated_at on old memories and must not
@@ -1899,34 +2231,7 @@ class RetrievalEngine:
     ) -> tuple[list[SearchResult], list[dict[str, str]]]:
         query = clean_text(query, 1000)
         terms = self._terms(query)
-        graph_terms = []
-        graph_ms = 0.0
-        if self.knowledge_graph_enabled and self.knowledge_graph_expansion_limit > 0:
-            graph_started = time.perf_counter()
-            graph_labels = await self.store.related_knowledge_terms(
-                terms,
-                scope=ctx.scope,
-                session_id=ctx.session_id,
-                group_id=ctx.group_id,
-                limit=self.knowledge_graph_expansion_limit,
-            )
-            graph_terms = self._knowledge_graph_anchor_terms(
-                graph_labels,
-                seed_terms=terms,
-                limit=self.knowledge_graph_expansion_limit,
-            )
-            graph_ms = (time.perf_counter() - graph_started) * 1000.0
-        expanded_terms = self._merge_terms(terms, graph_terms)
         include_pending = not self.policy.hide_pending_review
-        keyword_terms = self._keyword_candidate_terms(query, expanded_terms)
-
-        # Candidate sources are read in one bundled pass over the store's
-        # dedicated read-only connection instead of four separate gathered
-        # store calls that each re-acquired the single write connection lock
-        # (optimization_plan.md §6.1/§6.2). The embedding provider wait still
-        # overlaps the store reads via gather. Any bundle failure falls back
-        # to the legacy per-source reads with identical semantics.
-        load_started = time.perf_counter()
         time_window_spec: tuple[str, str, int] | None = None
         if time_intent is not None and time_intent.active:
             time_window_spec = (time_intent.start_at, time_intent.end_at, 1600)
@@ -1935,14 +2240,95 @@ class RetrievalEngine:
             if target_filter is not None and hasattr(target_filter, "store_query_spec")
             else None
         )
+
+        # Capture ACL state & revision before launching the remote embedding HTTP
+        # call so mid-flight ACL revocations are detected and never poison caches.
+        acl_revision_before: str | None = None
+        if self.policy.enable_acl_rules:
+            if self.embedding_enabled:
+                acl_rev_fn = getattr(self.store, "acl_revision", None)
+                mem_rev_fn = getattr(self.store, "memory_revision", None)
+                rev_coro = (
+                    acl_rev_fn()
+                    if callable(acl_rev_fn)
+                    else (mem_rev_fn() if callable(mem_rev_fn) else None)
+                )
+                if rev_coro is not None:
+                    acl_revision_before, acl_state = await asyncio.gather(
+                        rev_coro,
+                        self._acl_state(),
+                    )
+                else:
+                    acl_state = await self._acl_state()
+            else:
+                acl_state = await self._acl_state()
+        else:
+            acl_state = self._empty_acl_state()
+
+        load_started = time.perf_counter()
+        graph_terms: list[str] = []
+        expanded_terms: list[str] = list(terms)
+        graph_ms = 0.0
         bundle_error_type = ""
         fts_ms = 0.0
         vector_ms = 0.0
 
-        async def load_candidate_bundle() -> dict[str, Any] | None:
-            nonlocal bundle_error_type, fts_ms
+        async def load_graph_and_bundle() -> tuple[
+            dict[str, Any] | None,
+            list[MemoryRecord],
+            list[MemoryRecord],
+            list[MemoryRecord],
+            list[MemoryRecord],
+            list[MemoryRecord],
+            list[MemoryRecord],
+            bool,
+            dict[str, Any] | None,
+        ]:
+            nonlocal graph_terms, expanded_terms, graph_ms, bundle_error_type, fts_ms
+            if self.knowledge_graph_enabled and self.knowledge_graph_expansion_limit > 0:
+                from .scope_envelope import ScopeEnvelope
+
+                graph_started = time.perf_counter()
+                graph_env = ScopeEnvelope.from_context(ctx)
+                graph_labels = await self.store.related_knowledge_terms(
+                    terms,
+                    scope=ctx.scope,
+                    session_id=ctx.session_id,
+                    group_id=ctx.group_id,
+                    owner_bot_id=graph_env.owner_bot_id,
+                    persona_id=graph_env.persona_id,
+                    user_id=graph_env.user_id,
+                    strict_session_only=graph_env.strict_session_only,
+                    allow_group_public_in_private=self.policy.allow_group_public_in_private,
+                    envelope=graph_env,
+                    limit=self.knowledge_graph_expansion_limit,
+                )
+                graph_terms = self._knowledge_graph_anchor_terms(
+                    graph_labels,
+                    seed_terms=terms,
+                    limit=self.knowledge_graph_expansion_limit,
+                )
+                graph_ms = (time.perf_counter() - graph_started) * 1000.0
+            expanded_terms = self._merge_terms(terms, graph_terms)
+            keyword_terms = self._keyword_candidate_terms(query, expanded_terms)
+
             fts_started = time.perf_counter()
+            bundle: dict[str, Any] | None = None
             try:
+                acl_policies = acl_state.get("policies") if isinstance(acl_state, dict) else {}
+                has_acl_allow = bool(
+                    (acl_state.get("allow") if isinstance(acl_state, dict) else None)
+                    or any(
+                        isinstance(pol, dict)
+                        and (pol.get("read_mode") == "allow_all" or pol.get("share_mode") == "allow_all")
+                        for pol in (acl_policies.values() if isinstance(acl_policies, dict) else ())
+                    )
+                )
+                allow_cross_window = bool(
+                    has_acl_allow
+                    or self.policy.allow_group_public_in_private
+                    or self.policy.admin_read_all
+                )
                 bundle_kwargs: dict[str, Any] = {
                     "materialize_limit": self.DEFAULT_MATERIALIZE_LIMIT,
                     "current_window": {
@@ -1950,8 +2336,12 @@ class RetrievalEngine:
                         "session_id": ctx.session_id,
                         "user_id": ctx.user_id,
                         "group_id": ctx.group_id,
+                        "bot_id": ctx.bot_id,
                         "subject_person_id": ctx.subject_person_id,
                         "identity_assurance": ctx.identity_assurance,
+                        "strict_session_only": bool(ctx.strict_session_only),
+                        "admin_read_all": bool(self.policy.admin_read_all),
+                        "allow_cross_window": allow_cross_window,
                         "limit": self.current_window_candidate_limit,
                     },
                     "fts_terms": keyword_terms,
@@ -1964,59 +2354,28 @@ class RetrievalEngine:
                 }
                 if target_spec is not None:
                     bundle_kwargs["target_filter"] = target_spec
-                return await self.store.list_retrieval_candidate_bundle(**bundle_kwargs)
+                bundle = await self.store.list_retrieval_candidate_bundle(**bundle_kwargs)
             except Exception as error:
                 bundle_error_type = type(error).__name__
-                return None
+                bundle = None
             finally:
                 fts_ms = (time.perf_counter() - fts_started) * 1000.0
 
-        async def load_vector_candidates():
-            nonlocal vector_ms
-            vec_started = time.perf_counter()
-            try:
-                return await self._embedding_candidate_memories(
-                    query,
-                    ctx,
-                    include_pending=include_pending,
-                    time_intent=time_intent,
-                    acl_state=acl_state,
-                    acl_revision=acl_revision_before,
+            if bundle is not None:
+                bundle_timing_local = bundle.pop("_timing", None) or {}
+                return (
+                    bundle,
+                    bundle["ranked_candidates"],
+                    bundle["current_window_candidates"],
+                    bundle["fts_candidates"],
+                    bundle["keyword_candidates"],
+                    bundle["time_window_candidates"],
+                    bundle.get("target_person_candidates") or [],
+                    bool(bundle["keyword_fallback_used"]),
+                    bundle_timing_local,
                 )
-            finally:
-                vector_ms = (time.perf_counter() - vec_started) * 1000.0
 
-        acl_revision_before: str | None = None
-        if self.policy.enable_acl_rules:
-            if self.embedding_enabled:
-                acl_rev_fn = getattr(self.store, "acl_revision", None)
-                mem_rev_fn = getattr(self.store, "memory_revision", None)
-                if callable(acl_rev_fn):
-                    acl_revision_before = await acl_rev_fn()
-                elif callable(mem_rev_fn):
-                    acl_revision_before = await mem_rev_fn()
-            acl_state = await self._acl_state()
-        else:
-            acl_state = self._empty_acl_state()
-
-        # A local read failure must not restart the concurrent model request.
-        # Keep its one bounded attempt and fall back only the failed source.
-        bundle, vector_result = await asyncio.gather(
-            load_candidate_bundle(),
-            load_vector_candidates(),
-        )
-        if bundle is not None:
-            bundle_timing = bundle.pop("_timing", None) or {}
-            ranked_candidates = bundle["ranked_candidates"]
-            current_window_candidates = bundle["current_window_candidates"]
-            fts_candidates = bundle["fts_candidates"]
-            keyword_candidates = bundle["keyword_candidates"]
-            time_window_candidates = bundle["time_window_candidates"]
-            target_person_candidates = bundle.get("target_person_candidates") or []
-            use_keyword_fallback = bool(bundle["keyword_fallback_used"])
-        else:
             fallback_fts_started = time.perf_counter()
-            bundle_timing = None
             time_window_task = None
             if time_window_spec is not None:
                 time_window_task = self.store.list_time_window_candidate_memories(
@@ -2033,12 +2392,48 @@ class RetrievalEngine:
                     target_spec,
                     include_pending=include_pending,
                 )
+            async def _load_fts_fallback() -> list[MemoryRecord]:
+                acl_policies = acl_state.get("policies") if isinstance(acl_state, dict) else {}
+                has_acl_allow = bool(
+                    (acl_state.get("allow") if isinstance(acl_state, dict) else None)
+                    or any(
+                        isinstance(pol, dict)
+                        and (pol.get("read_mode") == "allow_all" or pol.get("share_mode") == "allow_all")
+                        for pol in (acl_policies.values() if isinstance(acl_policies, dict) else ())
+                    )
+                )
+                allow_cross = bool(
+                    has_acl_allow
+                    or self.policy.allow_group_public_in_private
+                    or self.policy.admin_read_all
+                )
+                try:
+                    return await self.store.list_fts_candidate_memories(
+                        keyword_terms,
+                        limit=1200,
+                        include_pending=include_pending,
+                        owner_bot_id="" if self.policy.admin_read_all else ctx.bot_id,
+                        scope="" if self.policy.admin_read_all else ctx.scope,
+                        group_id="" if self.policy.admin_read_all else ctx.group_id,
+                        session_id="" if self.policy.admin_read_all else ctx.session_id,
+                        user_id="" if self.policy.admin_read_all else ctx.user_id,
+                        subject_person_id="" if self.policy.admin_read_all else ctx.subject_person_id,
+                        strict_session_only=bool(ctx.strict_session_only),
+                        allow_cross_window=allow_cross,
+                    )
+                except TypeError:
+                    return await self.store.list_fts_candidate_memories(
+                        keyword_terms,
+                        limit=1200,
+                        include_pending=include_pending,
+                    )
+
             (
-                ranked_candidates,
-                current_window_candidates,
-                fts_candidates,
-                time_window_candidates,
-                target_person_candidates,
+                fb_ranked,
+                fb_current,
+                fb_fts,
+                fb_time,
+                fb_target,
             ) = await asyncio.gather(
                 self.store.list_candidate_memories(
                     limit=self.DEFAULT_MATERIALIZE_LIMIT,
@@ -2054,25 +2449,87 @@ class RetrievalEngine:
                     subject_person_id=ctx.subject_person_id,
                     identity_assurance=ctx.identity_assurance,
                 ),
-                self.store.list_fts_candidate_memories(
-                    keyword_terms,
-                    limit=1200,
-                    include_pending=include_pending,
-                ),
+                _load_fts_fallback(),
                 time_window_task if time_window_task is not None else asyncio.sleep(0, result=[]),
                 target_person_task if target_person_task is not None else asyncio.sleep(0, result=[]),
             )
-            use_keyword_fallback = len(fts_candidates) < self.keyword_fallback_min_fts_candidates
-            keyword_candidates = (
+            fb_use_keyword = len(fb_fts) < self.keyword_fallback_min_fts_candidates
+            fb_keyword = (
                 await self.store.list_keyword_candidate_memories(
                     keyword_terms,
                     limit=1200,
                     include_pending=include_pending,
                 )
-                if use_keyword_fallback
+                if fb_use_keyword
                 else []
             )
             fts_ms += (time.perf_counter() - fallback_fts_started) * 1000.0
+            return (
+                None,
+                fb_ranked,
+                fb_current,
+                fb_fts,
+                fb_keyword,
+                fb_time,
+                fb_target,
+                fb_use_keyword,
+                None,
+            )
+
+        async def load_vector_candidates():
+            nonlocal vector_ms
+            vec_started = time.perf_counter()
+            try:
+                return await self._embedding_candidate_memories(
+                    query,
+                    ctx,
+                    include_pending=include_pending,
+                    time_intent=time_intent,
+                    acl_state=acl_state,
+                    acl_revision=acl_revision_before,
+                )
+            finally:
+                vector_ms = (time.perf_counter() - vec_started) * 1000.0
+
+        async def load_person_weights_eager() -> dict[str, float] | None:
+            # Overlap person-weight read with remote embedding & bundle I/O on real stores;
+            # fall back to filtered person_weight_map when mocked or unavailable.
+            store_dict = getattr(self.store, "__dict__", {})
+            all_fn = getattr(self.store, "all_person_weights_map", None)
+            if "person_weight_map" in store_dict or not callable(all_fn):
+                return None
+            try:
+                return await all_fn(
+                    platform=clean_text(getattr(ctx, "platform", ""), 40),
+                    bot_id=clean_text(getattr(ctx, "bot_id", ""), 120),
+                )
+            except Exception:
+                return None
+
+        # Launch remote embedding HTTP concurrently with graph + FTS/bundle +
+        # person weights + emotion mood in one parallel wave.
+        (
+            graph_bundle_result,
+            vector_result,
+            eager_person_weights,
+            emotion_mood,
+        ) = await asyncio.gather(
+            load_graph_and_bundle(),
+            load_vector_candidates(),
+            load_person_weights_eager(),
+            self._emotion_retrieval_mood(ctx),
+        )
+        (
+            bundle,
+            ranked_candidates,
+            current_window_candidates,
+            fts_candidates,
+            keyword_candidates,
+            time_window_candidates,
+            target_person_candidates,
+            use_keyword_fallback,
+            bundle_timing,
+        ) = graph_bundle_result
         vector_candidates, vector_scores, embedding_info = vector_result
         if not self.embedding_enabled:
             vector_ms = 0.0
@@ -2119,16 +2576,20 @@ class RetrievalEngine:
                         seen_subjects.add(subject_id)
                         subject_ids.append(subject_id)
             if subject_ids:
-                person_strengths = await self.store.person_weight_map(
-                    user_ids=subject_ids[:200],
-                    platform=clean_text(getattr(ctx, "platform", ""), 40),
-                    bot_id=clean_text(getattr(ctx, "bot_id", ""), 120),
-                )
+                if eager_person_weights is not None:
+                    person_strengths = {
+                        sid: eager_person_weights[sid]
+                        for sid in subject_ids[:200]
+                        if sid in eager_person_weights
+                    }
+                else:
+                    person_strengths = await self.store.person_weight_map(
+                        user_ids=subject_ids[:200],
+                        platform=clean_text(getattr(ctx, "platform", ""), 40),
+                        bot_id=clean_text(getattr(ctx, "bot_id", ""), 120),
+                    )
         except Exception:
             person_strengths = {}
-        # H10：当前会话的情绪状态参与排序（倍率 + 未了债务跟进）。只读
-        # emotion_events，没有事件时是基线（倍率 1.0、加成为 0），行为不变。
-        emotion_mood = await self._emotion_retrieval_mood(ctx)
         ranking_started = time.perf_counter()
         results, blocked, ranking_info = await asyncio.to_thread(
             self._rank_candidates_sync,
@@ -2219,17 +2680,6 @@ class RetrievalEngine:
         """Score a private candidate snapshot without touching the event loop."""
         person_strengths = person_strengths or {}
         target_candidates = list(target_person_candidates or ())
-        route_lists: list[tuple[str, list[MemoryRecord]]] = [
-            ("fts", fts_candidates),
-            ("current_window", current_window_candidates),
-            ("keyword", keyword_candidates),
-            ("time_window", time_window_candidates),
-            ("vector", vector_candidates),
-            ("priority", ranked_candidates),
-        ]
-        if target_candidates:
-            route_lists.insert(1, ("target_person", target_candidates))
-        reciprocal_rank_scores = self._reciprocal_rank_scores(tuple(route_lists))
         prefilter_started = time.perf_counter()
         candidates, candidate_sources = self._merge_candidate_memories(
             ranked_candidates,
@@ -2245,11 +2695,20 @@ class RetrievalEngine:
         blocked_index: dict[str, list[dict[str, str]]] = {}
         time_filtered = 0
         now_utc = datetime.now(timezone.utc)
+        historical_window: tuple[datetime, datetime] | None = None
+        if time_intent is not None and time_intent.active:
+            w_start = self._parse_time(time_intent.start_at)
+            w_end = self._parse_time(time_intent.end_at)
+            if w_start is not None and w_end is not None and w_end <= now_utc:
+                historical_window = (w_start, w_end)
         for memory in candidates:
             memory_id = clean_text(memory.id, 120)
             memory_type = clean_text(getattr(memory, "memory_type", ""), 80).lower()
             visibility_reason, prefilter_reason = self._search_visibility_reason(
-                memory, ctx, acl_state
+                memory,
+                ctx,
+                acl_state,
+                allow_historical_superseded=historical_window is not None,
             )
             if visibility_reason:
                 if (
@@ -2266,6 +2725,7 @@ class RetrievalEngine:
                     ctx,
                     now=now_utc,
                     admin_read_all=bool(getattr(self.policy, "admin_read_all", False)),
+                    historical_window=historical_window,
                 )
                 if not lifecycle.eligible:
                     key = clean_text(lifecycle.reason or "lifecycle_ineligible", 180)
@@ -2315,6 +2775,27 @@ class RetrievalEngine:
                     stage=self._prefilter_rule_stage(key),
                 )
         prefilter_ms = (time.perf_counter() - prefilter_started) * 1000.0
+        # Post-filter RRF: filter each query-aware route to visible/eligible rows first,
+        # re-index ranks 1..N per route so cross-session noise cannot dilute local rank-1,
+        # and exclude query-agnostic static priority scans from RRF voting.
+        visible_ids = frozenset(
+            clean_text(memory.id, 120)
+            for memory, _reason, _lc in searchable
+            if clean_text(memory.id, 120)
+        )
+        route_lists: list[tuple[str, list[MemoryRecord]]] = [
+            ("fts", fts_candidates),
+            ("current_window", current_window_candidates),
+            ("keyword", keyword_candidates),
+            ("time_window", time_window_candidates),
+            ("vector", vector_candidates),
+        ]
+        if target_candidates:
+            route_lists.insert(1, ("target_person", target_candidates))
+        reciprocal_rank_scores = self._reciprocal_rank_scores(
+            tuple(route_lists),
+            visible_ids=visible_ids,
+        )
         profile = self._query_profile(query, expanded_terms)
         intent_profile = detect_query_intent(
             query,
@@ -2324,6 +2805,39 @@ class RetrievalEngine:
         )
         profile = dict(profile)
         profile["intent_profile"] = intent_profile
+        time_window_active = bool(time_intent is not None and time_intent.active)
+        profile["time_window_active"] = time_window_active
+        profile["time_window_widened_stage"] = clean_text(
+            getattr(time_intent, "widened_stage", "") if time_intent is not None else "",
+            24,
+        )
+        target_is_topical = bool(
+            target_filter is not None
+            and hasattr(target_filter, "is_open_ended_query")
+            and not target_filter.is_open_ended_query(query)
+        )
+        time_decision_source = clean_text(
+            getattr(time_intent, "decision_source", "") if time_intent is not None else "",
+            32,
+        )
+        time_granularity = clean_text(
+            getattr(time_intent, "granularity", "") if time_intent is not None else "",
+            32,
+        )
+        time_summary_like = (
+            bool(getattr(time_intent, "summary_like", False))
+            if time_intent is not None
+            else False
+        )
+        profile["time_window_relax_keyword_gate"] = bool(
+            time_window_active
+            and not target_is_topical
+            and (
+                time_summary_like
+                or time_decision_source in {"laya_bundle", "laya_standalone", "aux_llm", "calendar_syntax"}
+                or time_granularity in {"subday", "relative_recent"}
+            )
+        )
         self.last_intent_profile = intent_profile.as_dict()
         graph_term_set = frozenset(
             clean_text(term, 80).lower() for term in (graph_terms or ()) if clean_text(term, 80)
@@ -2523,14 +3037,44 @@ class RetrievalEngine:
             info["embedding_reason"] = "empty_query"
             return [], {}, info
 
-        try:
-            query_vector = await self._call_embedding_provider(query)
-            query_vector = self._normalize_vector(query_vector)
-        except Exception as error:
-            info["embedding_reason"] = f"embedding_query_error:{clean_text(self._describe_exception(error), 120)}"
-            info["embedding_fallback"] = "local_fts_keyword"
-            info["embedding_timeout_ms"] = self.embedding_timeout_ms
-            return [], {}, info
+        cached_vec = self._cached_query_vector(query)
+        if cached_vec:
+            query_vector = self._normalize_vector(cached_vec)
+            info["embedding_query_cache_hit"] = True
+        else:
+            emb_breaker = getattr(self, "embedding_circuit_breaker", None)
+            emb_provider_key = self.embedding_provider_id or "<auto>"
+            emb_is_probe = False
+            emb_probe_settled = False
+            if emb_breaker is not None:
+                allowed, emb_is_probe = emb_breaker.allow_request(emb_provider_key)
+                if not allowed:
+                    info["embedding_reason"] = "embedding_circuit_open"
+                    info["embedding_fallback"] = "local_fts_keyword"
+                    return [], {}, info
+            try:
+                query_vector, was_leader = await self._call_embedding_provider_with_role(query)
+                query_vector = self._normalize_vector(query_vector)
+                if emb_breaker is not None and query_vector and (was_leader or emb_is_probe):
+                    emb_breaker.record_success(emb_provider_key)
+                    emb_probe_settled = True
+            except _SharedInflightEmbeddingError as shared_err:
+                error = shared_err.cause
+                info["embedding_reason"] = f"embedding_query_error:{clean_text(self._describe_exception(error), 120)}"
+                info["embedding_fallback"] = "local_fts_keyword"
+                info["embedding_timeout_ms"] = self.embedding_timeout_ms
+                return [], {}, info
+            except Exception as error:
+                if emb_breaker is not None and is_transient_provider_failure(error):
+                    emb_breaker.record_failure(emb_provider_key, is_probe=emb_is_probe)
+                    emb_probe_settled = True
+                info["embedding_reason"] = f"embedding_query_error:{clean_text(self._describe_exception(error), 120)}"
+                info["embedding_fallback"] = "local_fts_keyword"
+                info["embedding_timeout_ms"] = self.embedding_timeout_ms
+                return [], {}, info
+            finally:
+                if emb_breaker is not None and emb_is_probe and not emb_probe_settled:
+                    emb_breaker.release_probe(emb_provider_key)
         if not query_vector:
             info["embedding_reason"] = "empty_query_vector"
             return [], {}, info
@@ -2674,19 +3218,23 @@ class RetrievalEngine:
         """A repeated question should not pay for a second embedding call."""
         if self.query_vector_cache_ttl_seconds <= 0 or not text:
             return []
-        cache_key = (self.embedding_provider_id, text)
+        from .vector_search import get_shared_query_embedding, normalize_query_embedding_text
+
+        norm_text = normalize_query_embedding_text(text)
+        if not norm_text:
+            return []
+        cache_key = (self.embedding_provider_id, norm_text)
         entry = self._query_vector_cache.get(cache_key)
         if entry is not None:
             stored_at, vector = entry
             if time.monotonic() - stored_at <= self.query_vector_cache_ttl_seconds:
                 return list(vector)
             self._query_vector_cache.pop(cache_key, None)
-        from .vector_search import get_shared_query_embedding
 
         shared = get_shared_query_embedding(
             self.embedding_provider,
             self.embedding_provider_id,
-            text,
+            norm_text,
             self.query_vector_cache_ttl_seconds,
         )
         if shared:
@@ -2697,29 +3245,89 @@ class RetrievalEngine:
     def _store_query_vector(self, text: str, vector: list[float]) -> None:
         if self.query_vector_cache_ttl_seconds <= 0 or not text or not vector:
             return
-        cache_key = (self.embedding_provider_id, text)
+        from .vector_search import normalize_query_embedding_text, put_shared_query_embedding
+
+        norm_text = normalize_query_embedding_text(text)
+        if not norm_text:
+            return
+        cache_key = (self.embedding_provider_id, norm_text)
         self._query_vector_cache[cache_key] = (time.monotonic(), list(vector))
         if len(self._query_vector_cache) > 64:
             oldest = min(self._query_vector_cache.items(), key=lambda item: item[1][0])[0]
             self._query_vector_cache.pop(oldest, None)
-        from .vector_search import put_shared_query_embedding
 
         put_shared_query_embedding(
             self.embedding_provider,
             self.embedding_provider_id,
-            text,
+            norm_text,
             vector,
         )
 
     async def _call_embedding_provider(self, text: str) -> list[float]:
+        try:
+            vector, _was_leader = await self._call_embedding_provider_with_role(text)
+            return vector
+        except _SharedInflightEmbeddingError as shared_err:
+            raise shared_err.cause from None
+
+    async def _call_embedding_provider_with_role(self, text: str) -> tuple[list[float], bool]:
         provider = self.embedding_provider
         text = clean_text(text, 2000)
         if provider is None:
-            return []
+            return [], True
         cached = self._cached_query_vector(text)
         if cached:
-            return cached
+            return cached, False
         deadline = time.monotonic() + self.embedding_timeout_ms / 1000.0
+
+        from .vector_search import normalize_query_embedding_text
+
+        norm_text = normalize_query_embedding_text(text)
+        inflight_key: tuple[int, int, str, str] | None = None
+        leader_future: asyncio.Future[_InflightEmbeddingOutcome] | None = None
+        if self.query_vector_cache_ttl_seconds > 0 and norm_text:
+            try:
+                loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                inflight_key = (id(loop), id(provider), self.embedding_provider_id, norm_text)
+                join_retries = 0
+                while True:
+                    with _QUERY_EMBEDDING_INFLIGHT_LOCK:
+                        existing_future = _QUERY_EMBEDDING_INFLIGHT.get(inflight_key)
+                        if existing_future is None or existing_future.done():
+                            leader_future = loop.create_future()
+                            _QUERY_EMBEDDING_INFLIGHT[inflight_key] = leader_future
+                            existing_future = None
+                    if existing_future is None:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise _SharedInflightEmbeddingError(asyncio.TimeoutError())
+                    try:
+                        async with exclude_model_call_wait():
+                            outcome = await await_with_timeout(
+                                asyncio.shield(existing_future), remaining
+                            )
+                    except asyncio.TimeoutError as timeout_exc:
+                        raise _SharedInflightEmbeddingError(timeout_exc) from None
+                    except asyncio.CancelledError:
+                        current = asyncio.current_task()
+                        cancelling_fn = getattr(current, "cancelling", None) if current is not None else None
+                        if callable(cancelling_fn) and cancelling_fn() > 0:
+                            raise
+                        outcome = _InflightEmbeddingOutcome(leader_cancelled=True)
+                    if outcome.leader_cancelled:
+                        if join_retries < 1 and (deadline - time.monotonic()) > 0:
+                            join_retries += 1
+                            continue
+                        raise _SharedInflightEmbeddingError(
+                            RuntimeError("embedding_leader_cancelled")
+                        )
+                    if outcome.error is not None:
+                        raise _SharedInflightEmbeddingError(outcome.error)
+                    return list(outcome.vector or ()), False
 
         async def maybe_wait(method: Any, *args: Any, **kwargs: Any) -> Any:
             async def invoke() -> Any:
@@ -2748,22 +3356,24 @@ class RetrievalEngine:
         success = False
         error = ""
         called_provider = False
+        result_vector: list[float] = []
+        caught_exc: BaseException | None = None
         try:
             if callable(get_embedding):
                 called_provider = True
                 payload = await maybe_wait(get_embedding, text)
                 success = True
-                vector = self._coerce_vector(payload)
-                self._store_query_vector(text, vector)
-                return vector
+                result_vector = self._coerce_vector(payload)
+                self._store_query_vector(text, result_vector)
+                return result_vector, True
 
             if callable(get_embeddings):
                 called_provider = True
                 payload = await maybe_wait(get_embeddings, [text])
                 success = True
-                vector = self._first_vector(payload)
-                self._store_query_vector(text, vector)
-                return vector
+                result_vector = self._first_vector(payload)
+                self._store_query_vector(text, result_vector)
+                return result_vector, True
 
             if callable(get_embeddings_batch):
                 called_provider = True
@@ -2778,14 +3388,30 @@ class RetrievalEngine:
                 except TypeError:
                     payload = await maybe_wait(get_embeddings_batch, [text])
                 success = True
-                vector = self._first_vector(payload)
-                self._store_query_vector(text, vector)
-                return vector
-            return []
-        except Exception as exc:
-            error = self._describe_exception(exc)
+                result_vector = self._first_vector(payload)
+                self._store_query_vector(text, result_vector)
+                return result_vector, True
+            return [], True
+        except BaseException as exc:
+            caught_exc = exc
+            if isinstance(exc, Exception):
+                error = self._describe_exception(exc)
             raise
         finally:
+            if inflight_key is not None and leader_future is not None:
+                with _QUERY_EMBEDDING_INFLIGHT_LOCK:
+                    if _QUERY_EMBEDDING_INFLIGHT.get(inflight_key) is leader_future:
+                        _QUERY_EMBEDDING_INFLIGHT.pop(inflight_key, None)
+                if not leader_future.done():
+                    if caught_exc is not None:
+                        if isinstance(caught_exc, Exception):
+                            leader_future.set_result(_InflightEmbeddingOutcome(error=caught_exc))
+                        else:
+                            # Isolate leader cancellation/BaseException so concurrent followers
+                            # never receive CancelledError and can retry or fall back to FTS.
+                            leader_future.set_result(_InflightEmbeddingOutcome(leader_cancelled=True))
+                    else:
+                        leader_future.set_result(_InflightEmbeddingOutcome(vector=list(result_vector)))
             if called_provider:
                 elapsed_ms = int((datetime.now(timezone.utc) - started).total_seconds() * 1000)
                 self._record_usage(
@@ -2871,10 +3497,15 @@ class RetrievalEngine:
             return []
         vector: list[float] = []
         for item in value:
+            if isinstance(item, bool):
+                return []
             try:
-                vector.append(float(item))
+                numeric = float(item)
             except Exception:
-                return RetrievalEngine._coerce_vector(value[0]) if value else []
+                return RetrievalEngine._coerce_vector(value[0]) if value and not vector else []
+            if not math.isfinite(numeric):
+                return []
+            vector.append(numeric)
         return vector
 
     def _first_vector(self, payload: Any) -> list[float]:
@@ -3189,15 +3820,20 @@ class RetrievalEngine:
         route_lists: tuple[tuple[str, list[MemoryRecord]], ...],
         *,
         rank_constant: int = 60,
+        visible_ids: frozenset[str] | set[str] | None = None,
     ) -> dict[str, float]:
         scores: dict[str, float] = {}
         for _route, memories in route_lists:
             seen: set[str] = set()
-            for rank, memory in enumerate(memories or [], start=1):
+            rank = 0
+            for memory in memories or []:
                 memory_id = clean_text(getattr(memory, "id", ""), 120)
                 if not memory_id or memory_id in seen:
                     continue
+                if visible_ids is not None and memory_id not in visible_ids:
+                    continue
                 seen.add(memory_id)
+                rank += 1
                 scores[memory_id] = scores.get(memory_id, 0.0) + (1.0 / (rank_constant + rank))
         return scores
 
@@ -3265,32 +3901,50 @@ class RetrievalEngine:
         acl_state: dict[str, object],
         *,
         include_core_memory: bool = False,
+        allow_historical_superseded: bool = False,
     ) -> tuple[str, str]:
         if is_memory_placeholder(memory):
             return "", "placeholder_memory"
         is_core = memory.memory_type == "core_memory" or (memory.metadata or {}).get("core_memory") is True
+        historical_superseded_candidate = (
+            allow_historical_superseded
+            and clean_text(getattr(memory, "validity_status", ""), 40).lower() == "superseded"
+            and clean_text(getattr(memory, "lifecycle", ""), 40).lower() == "archived"
+        )
         quality_allowed, quality_reason = (
             (True, "static_core_memory") if include_core_memory and is_core
-            else self._profile_retrieval_decision(memory)
+            else self._profile_retrieval_decision(
+                memory,
+                allow_historical_superseded=historical_superseded_candidate,
+            )
         )
         if not quality_allowed:
             return "", quality_reason
-        visible, visibility_reason = self.policy.is_visible(memory, ctx)
-        acl_deny_reason = self._acl_deny_reason(memory, ctx, acl_state)
+        visibility_target = (
+            replace(memory, lifecycle="stable_memory")
+            if historical_superseded_candidate
+            else memory
+        )
+        visible, visibility_reason = self.policy.is_visible(visibility_target, ctx)
+        acl_deny_reason = self._acl_deny_reason(visibility_target, ctx, acl_state)
         if visible:
             if acl_deny_reason:
                 return "", acl_deny_reason
             return visibility_reason, ""
         if acl_deny_reason:
             return "", acl_deny_reason
-        acl_reason = self._acl_visibility_reason(memory, ctx, visibility_reason, acl_state)
+        acl_reason = self._acl_visibility_reason(visibility_target, ctx, visibility_reason, acl_state)
         if acl_reason:
             return acl_reason, ""
-        privacy_reason = self._acl_privacy_guard_reason(memory, ctx, visibility_reason, acl_state)
+        privacy_reason = self._acl_privacy_guard_reason(visibility_target, ctx, visibility_reason, acl_state)
         return "", privacy_reason or visibility_reason
 
     @staticmethod
-    def _profile_retrieval_decision(memory: MemoryRecord) -> tuple[bool, str]:
+    def _profile_retrieval_decision(
+        memory: MemoryRecord,
+        *,
+        allow_historical_superseded: bool = False,
+    ) -> tuple[bool, str]:
         """Keep inactive and low-quality profile candidates out of every route."""
         memory_type = clean_text(getattr(memory, "memory_type", ""), 80).lower()
         metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
@@ -3302,6 +3956,10 @@ class RetrievalEngine:
         is_profile = memory_type in PROFILE_MEMORY_TYPES or bool(profile_state)
         if is_profile and review_status in {"pending", "rejected"}:
             return False, f"profile_review_{review_status}"
+        if allow_historical_superseded and clean_text(getattr(memory, "validity_status", ""), 40).lower() == "superseded":
+            if profile_state in {"candidate", "pending", "rejected"}:
+                return False, f"profile_state_{profile_state}"
+            return True, "historical_superseded_compatible"
         if is_profile and lifecycle == "archived":
             return False, "profile_state_archived"
         if profile_state in {
@@ -4330,49 +4988,73 @@ class RetrievalEngine:
     ) -> tuple[float, str]:
         haystack = self._haystack(memory)
         compact_haystack = "".join(haystack.split())
+        # Keep pure user-query terms strictly separated from 1-hop graph expansion terms
+        # so graph-only hits never double-count into BM25 or claim fake cross-channel agreement.
+        normalized_graph_terms = frozenset(
+            clean_text(g, 80).lower() for g in (graph_terms or ()) if clean_text(g, 80)
+        )
+        base_terms = [
+            term
+            for term in (terms or ())
+            if clean_text(term, 80) and clean_text(term, 80).lower() not in normalized_graph_terms
+        ]
         term_freqs = [
             self._term_frequency(haystack, term) if term else 0
-            for term in terms
+            for term in base_terms
         ]
         term_hits = sum(1 for freq in term_freqs if freq > 0)
+        graph_hits = 0
+        if normalized_graph_terms:
+            for g_term in normalized_graph_terms:
+                if g_term and self._term_frequency(haystack, g_term) > 0:
+                    graph_hits += 1
         exact_phrases = [str(item) for item in profile.get("exact_phrases", []) if str(item)]
         exact_hit = any(phrase in compact_haystack for phrase in exact_phrases)
         profile_hit = self._profile_query_matches_memory(
-            str(profile.get("query_text") or " ".join(terms)),
+            str(profile.get("query_text") or " ".join(base_terms or terms)),
             memory,
         )
         min_hits = int(profile.get("min_hits", 1) or 1)
         vector_relevant = vector_score >= self.embedding_score_threshold if self.embedding_enabled else False
+        total_evidence_hits = term_hits + graph_hits
+        time_window_active = bool(profile.get("time_window_active"))
+        time_window_relax_keyword_gate = bool(profile.get("time_window_relax_keyword_gate"))
+        in_time_window = "time" in route_families
         if (
             not terms
+            and not normalized_graph_terms
             and not vector_relevant
-            and not (route_families & self._QUERY_AWARE_ROUTE_SOURCES)
+            and not (route_families & self._QUERY_AWARE_ROUTE_FAMILIES)
         ):
             # R2：没有查询词、也没有语义/多路召回证据时，不再用 importance 硬排
             # 兜底。返回 0 分，让 _rank_candidates_sync 的 score <= 0 分支把它
             # 归入 blocked，上层自然走「没有检索到相关记忆」的提示分支。
             return 0.0, "no_query_terms"
         if (
-            terms
+            (base_terms or normalized_graph_terms)
             and not exact_hit
             and not profile_hit
-            and term_hits < min_hits
+            and total_evidence_hits < min_hits
             and not vector_relevant
+            and not (time_window_relax_keyword_gate and in_time_window)
         ):
-            return 0.0, f"keyword_hit_too_weak hits={term_hits}/{min_hits}"
-        graph_guard_reason = self._livingmemory_graph_relevance_guard(memory, term_hits, exact_hit, min_hits)
+            return 0.0, f"keyword_hit_too_weak hits={total_evidence_hits}/{min_hits}"
+        graph_guard_reason = self._livingmemory_graph_relevance_guard(
+            memory, total_evidence_hits, exact_hit, min_hits
+        )
         if graph_guard_reason and vector_score < min(0.98, self.embedding_score_threshold + 0.12):
             return 0.0, graph_guard_reason
         bm25 = 0.0
-        if terms:
-            # R1：真 BM25 —— 词频饱和(k1) + 文档长度归一化(b)，不再用裸
-            # str.count 的线性词频。b=0.75 时同长度文档的取值与历史公式一致。
+        has_base_lexical_evidence = term_hits > 0 or exact_hit or profile_hit
+        if base_terms and has_base_lexical_evidence:
+            # R1：真 BM25 —— 词频饱和(k1) + 文档长度归一化(b)，仅计纯查询词，
+            # 严禁把 1-hop 图谱扩展词混进 BM25 双计。
             document_length = float(len(compact_haystack) or 1)
             average_length = float(average_doc_len or 0.0) or document_length
             length_norm = 1.0 - self.bm25_b + self.bm25_b * (
                 document_length / max(1.0, average_length)
             )
-            for term, freq_int in zip(terms, term_freqs):
+            for term, freq_int in zip(base_terms, term_freqs):
                 if freq_int <= 0:
                     continue
                 freq = float(freq_int)
@@ -4402,7 +5084,12 @@ class RetrievalEngine:
         age_bonus = self._recency_bonus(memory.occurred_at or memory.created_at)
         persona_bonus = self._persona_relevance_bonus(memory, profile)
         dynamics_bonus = self._persona_dynamics_bonus(memory, profile)
-        route_bonus = self._route_agreement_bonus(route_families)
+        effective_route_families = route_families
+        if not has_base_lexical_evidence and "lexical" in effective_route_families:
+            effective_route_families = frozenset(
+                fam for fam in effective_route_families if fam != "lexical"
+            )
+        route_bonus = self._route_agreement_bonus(effective_route_families)
         vector_bonus = 0.0
         if vector_relevant:
             if self.embedding_score_threshold < 1.0:
@@ -4410,20 +5097,15 @@ class RetrievalEngine:
             else:
                 normalized_vector = vector_score
             vector_bonus = self.embedding_weight * max(0.0, min(1.0, normalized_vector))
-        graph_hits = 0
-        if graph_terms:
-            for g_term in graph_terms:
-                if g_term and self._term_frequency(haystack, g_term) > 0:
-                    graph_hits += 1
         graph_bonus = min(0.28, graph_hits * 0.11) if graph_hits > 0 else 0.0
         matched_channels: set[str] = set()
-        if term_hits > 0 or exact_hit or profile_hit:
+        if has_base_lexical_evidence:
             matched_channels.add("bm25")
         if vector_relevant:
             matched_channels.add("vector")
         if graph_hits > 0:
             matched_channels.add("graph")
-        if "time" in route_families:
+        if "time" in effective_route_families:
             matched_channels.add("time")
         agreement_bonus = max(route_bonus, compute_channel_agreement_bonus(matched_channels))
         raw_intent = profile.get("intent_profile")
@@ -4458,7 +5140,21 @@ class RetrievalEngine:
         # query-supported memories.  Strong lexical/profile evidence keeps
         # the historical weight; weak single-channel candidates are damped.
         strong_query_evidence = exact_hit or profile_hit or (vector_relevant and term_hits >= min_hits)
-        importance_weight = 0.55 if strong_query_evidence else 0.28
+        time_window_fit_bonus = 0.0
+        if time_window_active and in_time_window:
+            widened_stage = str(profile.get("time_window_widened_stage") or "").strip().lower()
+            if widened_stage == "same_day":
+                time_window_fit_bonus = 0.15
+            elif widened_stage == "buffer":
+                time_window_fit_bonus = 0.25
+            else:
+                time_window_fit_bonus = 0.45
+        if strong_query_evidence:
+            importance_weight = 0.55
+        elif time_window_active and in_time_window:
+            importance_weight = 0.35
+        else:
+            importance_weight = 0.28
         base_prior = (
             scope_bonus
             + memory.importance * importance_weight
@@ -4467,6 +5163,7 @@ class RetrievalEngine:
             + dynamics_bonus
             + rrf_bonus
             + person_bonus
+            + time_window_fit_bonus
         )
         pre_score = (
             weighted_lexical
@@ -4524,7 +5221,7 @@ class RetrievalEngine:
             f"decay={lifecycle.decay_factor:.3f};salience={lifecycle.salience:.2f};"
             f"reinforcement={lifecycle.reinforcement:.2f};{lifecycle.reason}"
             f"routes={'+'.join(sorted(route_families)) or '-'};route_bonus={agreement_bonus:.2f};"
-            f"intent={intent_profile.kind};person={person_bonus:.2f}"
+            f"tw_fit={time_window_fit_bonus:.2f};intent={intent_profile.kind};person={person_bonus:.2f}"
             f"{source_reason}"
         )
 

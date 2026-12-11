@@ -58,7 +58,7 @@ class ScarWeightPolarityTests(unittest.TestCase):
             memory_type="conversation_summary",
             content="约定好周末一起继续写完这个角色设定和剧情文档，答应你不会忘记。",
             metadata={
-                "open_loops": ["周末写完角色设定"],
+                "open_loops": [{"topic": "周末写完角色设定", "kind": "promise"}],
                 "creative_threads": ["角色剧情线"],
             },
         )
@@ -99,7 +99,15 @@ class ScarWeightPolarityTests(unittest.TestCase):
             id="m-real-scar",
             memory_type="conversation_summary",
             content="那天我们大吵了一架，觉得特别受伤也很委屈，甚至难过到哭了。",
-            metadata={"sentiment": "negative"},
+            metadata={
+                "sentiment": "negative",
+                "signals": {
+                    "emotional_polarity": "negative",
+                    "unresolved_hurt": True,
+                    "relationship_phase": "conflict",
+                    "dimensions": ["emotional", "relationship"],
+                },
+            },
         )
         dims = self.evaluator.persona_dimensions(record)
         self.assertEqual("conflict", dims["relationship_phase"])
@@ -150,7 +158,7 @@ class CompanionV2DetectionAndYieldTests(unittest.TestCase):
         self.assertTrue(detected_group["has_v2"])
         self.assertTrue(detected_group["has_v2_relationship_context"])
         self.assertTrue(detected_group["has_v2_group_context"])
-        self.assertFalse(detected_group["has_group_context"])
+        self.assertTrue(detected_group["has_group_context"])
 
     def test_v2_relationship_context_suppresses_acquaintance_hint_and_phase_writes(self) -> None:
         service = self._bare_service()

@@ -22,21 +22,28 @@ ROOT = bootstrap_package()
 from astrbot_plugin_memory_companion.core.config import ConfigView
 from astrbot_plugin_memory_companion.core.latency import (
     DEFAULT_MEMORY_HOOK_BUDGET_SECONDS,
+    DEFAULT_RECALL_LATENCY_BUDGET_MS,
     MAX_MEMORY_HOOK_BUDGET_SECONDS,
+    TIER_MEMORY_HOOK_BUDGET_SECONDS,
+    TIER_RECALL_LATENCY_BUDGET_MS,
     bounded_memory_hook_budget_seconds,
 )
 from astrbot_plugin_memory_companion.core.models import SessionContext
 from astrbot_plugin_memory_companion.core.operations import PRESETS, apply_preset
 from astrbot_plugin_memory_companion.core import performance_tuning as perf_mod
 from astrbot_plugin_memory_companion.core.performance_tuning import (
+    ATLAS_SENTINELS,
+    CROSS_MODULE_ZERO_SENTINELS,
     PERFORMANCE_PARAMS,
     PERFORMANCE_TIER_SPECS,
     SQLITE_SENTINELS,
     _detect_cgroup_cpu_limit,
     _detect_cgroup_memory_mb,
+    _is_sentinel_value,
     build_performance_config_updates,
     detect_host_hardware,
     resolve_performance_plan,
+    resolve_tier_defaults,
 )
 from astrbot_plugin_memory_companion.core.service import MemoryCompanionService
 from astrbot_plugin_memory_companion.core.store import MemoryStore
@@ -118,7 +125,7 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
         self.assertEqual("turbo", plan_auto_high.effective_tier)
         self.assertEqual(64, plan_auto_high.sqlite_cache_size_mb)
         self.assertEqual(512, plan_auto_high.sqlite_mmap_size_mb)
-        self.assertEqual(8, plan_auto_high.sqlite_read_pool_size)
+        self.assertEqual(4, plan_auto_high.sqlite_read_pool_size)
         self.assertEqual(512, plan_auto_high.vector_snapshot_cache_mb)
         self.assertEqual(4, plan_auto_high.embedding_background_concurrency)
         self.assertEqual(2200, plan_auto_high.recall_latency_budget_ms)
@@ -128,7 +135,7 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
         hw_32g = detect_host_hardware(host_memory_mb=32768, cpu_count=16, is_32bit=False)
         plan_32g = resolve_performance_plan({"performance": {"profile": "turbo"}}, hardware=hw_32g)
         self.assertEqual(1024, plan_32g.sqlite_mmap_size_mb)
-        self.assertEqual(12, plan_32g.sqlite_read_pool_size)
+        self.assertEqual(4, plan_32g.sqlite_read_pool_size)
 
         plan_compat = resolve_performance_plan({"performance": {"profile": "compat"}}, hardware=hw_32g)
         self.assertEqual("compat", plan_compat.effective_tier)
@@ -301,7 +308,8 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
 
     def test_hook_budget_ceiling_8s_and_plugin_profile_fallback(self) -> None:
         self.assertEqual(8.0, MAX_MEMORY_HOOK_BUDGET_SECONDS)
-        self.assertEqual(2.0, DEFAULT_MEMORY_HOOK_BUDGET_SECONDS)
+        self.assertEqual(3.0, DEFAULT_MEMORY_HOOK_BUDGET_SECONDS)
+        self.assertEqual(1800, DEFAULT_RECALL_LATENCY_BUDGET_MS)
         self.assertEqual(5.0, bounded_memory_hook_budget_seconds(5.0))
         self.assertEqual(8.0, bounded_memory_hook_budget_seconds(8.0))
         self.assertEqual(8.0, bounded_memory_hook_budget_seconds(15.0))
@@ -354,6 +362,227 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
                 resolve_performance_plan(shell_low.service.config, hardware=hw_mid).hook_request_budget_seconds,
             )
 
+    def test_zero_sentinel_budget_keys_follow_tier_and_never_clamp_to_minimums(self) -> None:
+        hw_mid = detect_host_hardware(host_memory_mb=8192, cpu_count=4, is_32bit=False)
+
+        # Single source of truth: latency.py tier maps drive performance_tuning defaults
+        self.assertIs(TIER_MEMORY_HOOK_BUDGET_SECONDS, perf_mod.TIER_MEMORY_HOOK_BUDGET_SECONDS)
+        self.assertIs(TIER_RECALL_LATENCY_BUDGET_MS, perf_mod.TIER_RECALL_LATENCY_BUDGET_MS)
+        for tier in ("eco", "balanced", "turbo", "compat"):
+            tier_defs = resolve_tier_defaults(tier, hw_mid)
+            self.assertEqual(
+                TIER_MEMORY_HOOK_BUDGET_SECONDS[tier],
+                tier_defs["memory_injection.hook_request_budget_seconds"],
+            )
+            self.assertEqual(
+                TIER_RECALL_LATENCY_BUDGET_MS[tier],
+                tier_defs["retrieval_advanced.recall_latency_budget_ms"],
+            )
+
+        # Minimal zero-budget repro without explicit performance profile falls back to balanced defaults
+        minimal_plan = resolve_performance_plan(
+            {
+                "memory_injection": {"hook_request_budget_seconds": 0.0},
+                "retrieval_advanced": {"recall_latency_budget_ms": 0},
+            },
+            hardware=hw_mid,
+        )
+        self.assertEqual("balanced", minimal_plan.effective_tier)
+        self.assertEqual(3.0, minimal_plan.hook_request_budget_seconds)
+        self.assertEqual(1800, minimal_plan.recall_latency_budget_ms)
+        self.assertEqual({}, minimal_plan.overrides)
+        self.assertEqual((), minimal_plan.clamped_fields)
+
+        sentinel_inputs = (
+            0,
+            0.0,
+            -0.0,
+            -1,
+            -0.5,
+            "",
+            "   ",
+            None,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "nan",
+            "inf",
+            "-inf",
+        )
+        for managed in (False, True):
+            for tier, expected_hook, expected_recall, expected_conc, expected_wal in (
+                ("eco", 2.0, 1200, 1, 4 * 1024 * 1024),
+                ("balanced", 3.0, 1800, 2, 8 * 1024 * 1024),
+                ("turbo", 3.0, 2200, 4, 16 * 1024 * 1024),
+                ("compat", 5.0, 3000, 1, 4 * 1024 * 1024),
+            ):
+                for zero_val in sentinel_inputs:
+                    with self.subTest(managed=managed, tier=tier, zero_val=zero_val):
+                        cfg = {
+                            "performance": {"profile": tier, "managed_by_profile": managed, "applied_tier": tier},
+                            "memory_injection": {"hook_request_budget_seconds": zero_val},
+                            "retrieval_advanced": {
+                                "recall_latency_budget_ms": zero_val,
+                                "embedding_background_concurrency": zero_val,
+                            },
+                            "maintenance": {"wal_checkpoint_min_bytes": zero_val},
+                        }
+                        plan = resolve_performance_plan(cfg, hardware=hw_mid)
+                        self.assertEqual(expected_hook, plan.hook_request_budget_seconds)
+                        self.assertEqual(expected_recall, plan.recall_latency_budget_ms)
+                        self.assertEqual(expected_conc, plan.embedding_background_concurrency)
+                        self.assertEqual(expected_wal, plan.wal_checkpoint_min_bytes)
+                        self.assertEqual({}, plan.overrides)
+                        self.assertEqual((), plan.clamped_fields)
+
+                        shell = main_module.MemoryCompanionPlugin.__new__(main_module.MemoryCompanionPlugin)
+                        shell.service = SimpleNamespace(config=ConfigView(cfg))
+                        with patch.object(perf_mod, "detect_host_hardware", return_value=hw_mid):
+                            self.assertEqual(expected_hook, shell._hook_request_budget_seconds())
+
+        # Explicit positive overrides are preserved cleanly without clamping
+        positive_plan = resolve_performance_plan(
+            {
+                "performance": {"profile": "balanced"},
+                "memory_injection": {"hook_request_budget_seconds": 2.5},
+                "retrieval_advanced": {
+                    "recall_latency_budget_ms": 2500,
+                    "embedding_background_concurrency": 3,
+                },
+                "maintenance": {"wal_checkpoint_min_bytes": 12 * 1024 * 1024},
+            },
+            hardware=hw_mid,
+        )
+        self.assertEqual(2.5, positive_plan.hook_request_budget_seconds)
+        self.assertEqual(2500, positive_plan.recall_latency_budget_ms)
+        self.assertEqual(3, positive_plan.embedding_background_concurrency)
+        self.assertEqual(12 * 1024 * 1024, positive_plan.wal_checkpoint_min_bytes)
+        self.assertEqual((), positive_plan.clamped_fields)
+
+        # Raw sentinel overrides even when stale stored_overrides still holds a positive number
+        plan_stale_cleared = resolve_performance_plan(
+            {
+                "performance": {
+                    "profile": "compat",
+                    "managed_by_profile": True,
+                    "applied_tier": "compat",
+                    "overrides": {
+                        "memory_injection.hook_request_budget_seconds": 6.5,
+                        "retrieval_advanced.recall_latency_budget_ms": 4000,
+                    },
+                },
+                "memory_injection": {"hook_request_budget_seconds": 0.0},
+                "retrieval_advanced": {"recall_latency_budget_ms": float("nan")},
+            },
+            hardware=hw_mid,
+        )
+        self.assertEqual(5.0, plan_stale_cleared.hook_request_budget_seconds)
+        self.assertEqual(3000, plan_stale_cleared.recall_latency_budget_ms)
+        self.assertEqual({}, plan_stale_cleared.overrides)
+        self.assertEqual((), plan_stale_cleared.clamped_fields)
+
+        # Passing 0 / -1 / NaN via POST /performance/tuning clears an existing override cleanly
+        raw, plan_set = build_performance_config_updates(
+            {},
+            profile="balanced",
+            overrides={
+                "memory_injection.hook_request_budget_seconds": 6.0,
+                "retrieval_advanced.recall_latency_budget_ms": 4000,
+                "retrieval_advanced.embedding_background_concurrency": 5,
+                "maintenance.wal_checkpoint_min_bytes": 16 * 1024 * 1024,
+            },
+            hardware=hw_mid,
+        )
+        self.assertEqual(6.0, plan_set.hook_request_budget_seconds)
+        self.assertEqual(4000, plan_set.recall_latency_budget_ms)
+        self.assertEqual(5, plan_set.embedding_background_concurrency)
+        self.assertEqual(16 * 1024 * 1024, plan_set.wal_checkpoint_min_bytes)
+        _updated, plan_reset = build_performance_config_updates(
+            raw,
+            overrides={
+                "memory_injection.hook_request_budget_seconds": 0,
+                "retrieval_advanced.recall_latency_budget_ms": -1,
+                "retrieval_advanced.embedding_background_concurrency": 0,
+                "maintenance.wal_checkpoint_min_bytes": float("nan"),
+            },
+            hardware=hw_mid,
+        )
+        self.assertEqual(3.0, plan_reset.hook_request_budget_seconds)
+        self.assertEqual(1800, plan_reset.recall_latency_budget_ms)
+        self.assertEqual(2, plan_reset.embedding_background_concurrency)
+        self.assertEqual(8 * 1024 * 1024, plan_reset.wal_checkpoint_min_bytes)
+        self.assertEqual({}, plan_reset.overrides)
+        self.assertEqual((), plan_reset.clamped_fields)
+
+    def test_zero_means_auto_metadata_matches_all_zero_sentinel_specs(self) -> None:
+        expected_zero_auto_keys = (
+            {k for k, v in SQLITE_SENTINELS.items() if v == 0}
+            | {k for k, v in ATLAS_SENTINELS.items() if v == 0}
+            | set(CROSS_MODULE_ZERO_SENTINELS)
+        )
+        actual_zero_auto_keys = {spec.key for spec in PERFORMANCE_PARAMS if spec.zero_means_auto}
+        self.assertEqual(expected_zero_auto_keys, actual_zero_auto_keys)
+        for spec in PERFORMANCE_PARAMS:
+            self.assertEqual(spec.zero_means_auto, spec.to_dict()["zero_means_auto"], spec.key)
+            if spec.zero_means_auto:
+                self.assertIn(spec.value_type, {"int", "float"}, spec.key)
+                self.assertTrue(_is_sentinel_value(spec.key, 0), spec.key)
+                self.assertTrue(_is_sentinel_value(spec.key, 0.0), spec.key)
+                self.assertTrue(_is_sentinel_value(spec.key, -1), spec.key)
+                self.assertTrue(_is_sentinel_value(spec.key, float("nan")), spec.key)
+                self.assertTrue(_is_sentinel_value(spec.key, float("inf")), spec.key)
+
+    def test_clamp_kind_distinguishes_range_bound_from_ram_oom(self) -> None:
+        hw_1g = detect_host_hardware(host_memory_mb=1024, cpu_count=2, is_32bit=False)
+        _u1, plan_range = build_performance_config_updates(
+            {},
+            profile="balanced",
+            overrides={
+                "memory_injection.hook_request_budget_seconds": 0.05,
+                "retrieval_advanced.recall_latency_budget_ms": 200,
+            },
+            hardware=hw_1g,
+        )
+        self.assertEqual(0.1, plan_range.hook_request_budget_seconds)
+        self.assertEqual(500, plan_range.recall_latency_budget_ms)
+        range_by_key = {c["key"]: c for c in plan_range.clamped_fields}
+        self.assertEqual("range_bound", range_by_key["memory_injection.hook_request_budget_seconds"]["kind"])
+        self.assertEqual("range_bound", range_by_key["retrieval_advanced.recall_latency_budget_ms"]["kind"])
+
+        _u2, plan_upper = build_performance_config_updates(
+            {},
+            profile="balanced",
+            overrides={"memory_injection.hook_request_budget_seconds": 12.0},
+            hardware=hw_1g,
+        )
+        self.assertEqual(8.0, plan_upper.hook_request_budget_seconds)
+        self.assertEqual(1, len(plan_upper.clamped_fields))
+        self.assertEqual("range_bound", plan_upper.clamped_fields[0]["kind"])
+
+        _u3, plan_mixed = build_performance_config_updates(
+            {},
+            profile="turbo",
+            overrides={
+                "performance.sqlite_cache_size_mb": 256,
+                "memory_injection.hook_request_budget_seconds": 0.05,
+            },
+            hardware=hw_1g,
+        )
+        mixed_by_key = {c["key"]: c for c in plan_mixed.clamped_fields}
+        self.assertEqual("ram_oom", mixed_by_key["performance.sqlite_cache_size_mb"]["kind"])
+        self.assertEqual("range_bound", mixed_by_key["memory_injection.hook_request_budget_seconds"]["kind"])
+
+        hw_32bit = detect_host_hardware(host_memory_mb=8192, cpu_count=4, is_32bit=True)
+        _u4, plan_32 = build_performance_config_updates(
+            {},
+            profile="balanced",
+            overrides={"performance.sqlite_mmap_size_mb": 512},
+            hardware=hw_32bit,
+        )
+        mmap_items = [c for c in plan_32.clamped_fields if c["key"] == "performance.sqlite_mmap_size_mb"]
+        self.assertEqual(1, len(mmap_items))
+        self.assertEqual("ram_oom", mmap_items[0]["kind"])
+
 
 class StoreHotReloadDiskGuardAndApiTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
@@ -372,9 +601,10 @@ class StoreHotReloadDiskGuardAndApiTests(unittest.IsolatedAsyncioTestCase):
         store.initialize()
         try:
             self.assertEqual(-32768, store._conn.execute("PRAGMA cache_size").fetchone()[0])
-            self.assertEqual(256 * 1024 * 1024, store._conn.execute("PRAGMA mmap_size").fetchone()[0])
+            expected_balanced_mmap = 0 if sys.platform == "win32" else 256 * 1024 * 1024
+            self.assertEqual(expected_balanced_mmap, store._conn.execute("PRAGMA mmap_size").fetchone()[0])
             self.assertEqual(1, store._conn.execute("PRAGMA synchronous").fetchone()[0])  # NORMAL = 1
-            self.assertEqual(6, store._read_pool_max)
+            self.assertEqual(4, store._read_pool_max)
 
             # Open dedicated read connections AND have 1 idle + 1 in-flight pooled connection simultaneously
             rconn, _ = store._read_connection_for_bundle()
@@ -406,10 +636,10 @@ class StoreHotReloadDiskGuardAndApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(pooled_inflight, store._read_pool_all)
             self.assertEqual(0, len(store._read_pool_idle))
 
-            # Next pooled checkout picks up new generation & new PRAGMAs
+            # Next pooled checkout picks up new generation & role-tiered pool PRAGMAs (<= 8 MiB)
             fresh = store._acquire_pooled_read_conn_sync()
             try:
-                self.assertEqual(-16384, fresh.execute("PRAGMA cache_size").fetchone()[0])
+                self.assertEqual(-8192, fresh.execute("PRAGMA cache_size").fetchone()[0])
                 self.assertEqual(0, fresh.execute("PRAGMA mmap_size").fetchone()[0])
                 self.assertEqual(store._read_pool_generation, store._read_pool_conn_gen[fresh])
             finally:

@@ -49,12 +49,12 @@ class PanelRegressionTests(unittest.TestCase):
 
     def test_webview_actions_do_not_depend_on_native_dialogs(self) -> None:
         self.assertIsNone(re.search(r"\b(?:confirm|alert|prompt)\s*\(", self.script))
-        self.assertIn("function showInlineConfirmation(title, message, confirmLabel)", self.script)
+        self.assertIn("function showInlineConfirmation(title, message, confirmLabel, options)", self.script)
         self.assertIn("const confirmed = await showInlineConfirmation(", self.script)
         self.assertIn('await showInlineConfirmation("删除记忆"', self.script)
         self.assertIn('await showInlineConfirmation("清空全部记忆"', self.script)
-        # LivingMemory 迁移入口仍然存在，且走页面 API 而不是原生对话框。
-        self.assertIn("bind(\"#lmRunBtn\"", self.script)
+        # LivingMemory 迁移入口仍然存在，且走内联确认与页面 API 而不是原生对话框。
+        self.assertIn('$("#lmRunBtn", node)', self.script)
         self.assertIn('apiPost("/import/livingmemory/run"', self.script)
 
     def test_personal_memory_failures_are_visible_and_recoverable(self) -> None:
@@ -99,9 +99,10 @@ class PanelRegressionTests(unittest.TestCase):
 
         self.assertIn('await apiPost("/config/module/update", { module: moduleId, values });', block)
         self.assertIn("toast(", block)
-        self.assertIn('if (!data || data.success === false) throw new Error(', self.script)
+        self.assertIn('if (!data || data.success === false) {', self.script)
         self.assertIn('if (data && data.status === "error") {', self.script)
-        self.assertIn('throw new Error(data.message || data.error || "请求失败");', self.script)
+        self.assertIn('new Error(data.message || data.error || "请求失败")', self.script)
+        self.assertIn("throw err;", self.script)
 
     def test_non_qq_private_sessions_are_not_labeled_as_qq_users(self) -> None:
         # 窗口类型改由后端 target_kind 判定，面板原样展示，不再用 id 猜平台。
@@ -217,7 +218,7 @@ class PanelRegressionTests(unittest.TestCase):
         self.assertIn("function applyMode(mode)", self.script)
         self.assertIn("const modeToggle = $(\"#modeToggle\");", self.script)
         self.assertIn("modeToggle.addEventListener(\"click\", () => {", self.script)
-        self.assertIn("window.localStorage.setItem(MODE_KEY, state.mode);", self.script)
+        self.assertIn("safeStorageSet(MODE_KEY, state.mode);", self.script)
         self.assertIn("document.documentElement.dataset.uiMode = state.mode;", self.script)
         self.assertIn('html[data-ui-mode="cinema"]', self.styles)
 
@@ -233,8 +234,8 @@ class PanelRegressionTests(unittest.TestCase):
         self.assertIn('id="auditBatch"', self.script)
         self.assertIn('bind("#auditPreviewBtn"', self.script)
         self.assertIn('bind("#auditStatusBtn"', self.script)
-        self.assertIn('bind("#auditApplyBtn"', self.script)
-        self.assertIn('bind("#auditRollbackBtn"', self.script)
+        self.assertIn('$("#auditApplyBtn", node)', self.script)
+        self.assertIn('$("#auditRollbackBtn", node)', self.script)
         self.assertIn('apiPost("/maintenance/audit/preview"', self.script)
         self.assertIn('apiGet("/maintenance/audit/status?batch_id="', self.script)
         self.assertIn('apiPost("/maintenance/audit/apply"', self.script)
@@ -248,7 +249,7 @@ class PanelRegressionTests(unittest.TestCase):
         self.assertIn('{ key: "personal", meta: SCOPE_META.personal, jump: "botlife", filter: "", exact: false }', self.script)
         # 档案与私聊记忆共用同一个检视视图与筛选参数。
         self.assertIn('defineView("inspect"', self.script)
-        self.assertIn('state.filters = { scope: filter.slice(6), q: "", visibility: "", lifecycle: "", memoryType: "", target: "" };', self.script)
+        self.assertIn('state.filters = { scope: filter.slice(6), q: "", visibility: "", lifecycle: "", memoryType: "", target: "", ownerBot: "", sourcePlugin: "" };', self.script)
         self.assertIn('if (filter === "profile") {', self.script)
 
     def test_starmap_view_is_removed_from_panel(self) -> None:
