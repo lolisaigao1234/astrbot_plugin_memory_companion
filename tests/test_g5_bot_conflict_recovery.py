@@ -261,7 +261,12 @@ async def test_unassigned_conflict_signature_persists_and_dedupes_warnings_acros
 ) -> None:
     store = MemoryStore(tmp_path / "dedupe.db")
     store.initialize()
+    # AstrBot's plugin logger can bypass the root handler used by caplog.
+    logger = service_mod.logger
+    direct_capture = not logger.propagate and caplog.handler not in logger.handlers
     try:
+        if direct_capture:
+            logger.addHandler(caplog.handler)
         sid = "default:FriendMessage:u9"
         rows = [{"id": "t1"}, {"id": "t2"}]
         caplog.set_level(logging.WARNING)
@@ -284,7 +289,7 @@ async def test_unassigned_conflict_signature_persists_and_dedupes_warnings_acros
             for rec in caplog.records
             if rec.levelno == logging.WARNING and "摘要恢复因身份校验失败而跳过" in rec.getMessage()
         ]
-        assert len(warning_msgs) == 1, f"Expected <=1 WARNING across 12 polls / 3 restarts, got {len(warning_msgs)}"
+        assert len(warning_msgs) == 1, f"Expected exactly 1 WARNING across 12 polls / 3 restarts, got {len(warning_msgs)}"
         assert "健康诊所" in warning_msgs[0]
 
         persisted = await store.get_summary_failure(sid)
@@ -292,4 +297,6 @@ async def test_unassigned_conflict_signature_persists_and_dedupes_warnings_acros
         assert persisted["last_error"] == "bot_conflict"
         assert persisted["metadata"]["conflict_signature"]
     finally:
+        if direct_capture:
+            logger.removeHandler(caplog.handler)
         store.close()

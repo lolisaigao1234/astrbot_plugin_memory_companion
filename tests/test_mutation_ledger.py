@@ -506,6 +506,7 @@ class MutationLedgerCoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("resummarize_count", restored.metadata)
 
     async def test_list_mutation_batches_200x500kb_benchmark_and_legacy_fallback(self) -> None:
+        import gc
         import time
         import tracemalloc
         from astrbot_plugin_memory_companion.core.mutation_ledger import (
@@ -564,6 +565,8 @@ class MutationLedgerCoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(200, len(warmup))
         self.assertTrue(all(item["before_count"] == 2 for item in warmup))
 
+        # Collect setup garbage before timing. Keep GC enabled during the queries.
+        gc.collect()
         timings_ms: list[float] = []
         tracemalloc.start()
         try:
